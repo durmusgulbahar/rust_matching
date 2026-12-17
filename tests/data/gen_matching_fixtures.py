@@ -1,6 +1,6 @@
-"""Golden data for rusq_decode's matching decoder (step 5).
+"""Golden data for the matching decoder.
 
-Run from the repo root:  .venv/bin/python -I rusq_decode/tests/data/gen_matching_fixtures.py
+Run from the repository root:  python -I tests/data/gen_matching_fixtures.py
 
 Writes matching.json with three lists. Every case records what PyMatching 2 returns
 for every shot: the predicted observables (a bit mask) and the solution weight

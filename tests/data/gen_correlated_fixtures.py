@@ -1,6 +1,6 @@
-"""Golden data for rusq_decode's correlated matching and decoding to edges (step 7).
+"""Golden data for correlated matching and decoding to edges.
 
-Run from the repo root:  .venv/bin/python -I rusq_decode/tests/data/gen_correlated_fixtures.py
+Run from the repository root:  python -I tests/data/gen_correlated_fixtures.py
 
 Writes correlated.json: a list of cases, each a detector error model (encoded as in
 gen_matching_fixtures.py, already rounded the way PyMatching reads it) and, for every

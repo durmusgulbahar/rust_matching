@@ -26,3 +26,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       - run: cargo build --release
+
+  # Random cases against PyMatching, compared bit for bit. Linux x86-64 is the exact
+  # reference: PyMatching's wheel there does not fuse multiply-adds (see fuzz/).
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install stim==1.16.0 pymatching==2.4.0 numpy
+      - run: cargo build --release --example diff_pymatching
+      - run: python -I fuzz/diff_pymatching.py --cases 1500 --seed ${{ github.run_number }}
