@@ -40,6 +40,15 @@ use search::ImpliedWeight;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// The largest node index. The decoder stores nodes as `u32`, with `u32::MAX` for "no
+/// node". Memory grows with the largest index used, not the number of nodes.
+pub const MAX_NODE_INDEX: usize = u32::MAX as usize - 1;
+
+/// The most instructions a detector error model may expand to, `repeat` blocks counted in
+/// full. Far beyond any real model; above it, loading would take too long or run out of
+/// memory, so it is refused.
+pub const MAX_EXPANDED_INSTRUCTIONS: u64 = u32::MAX as u64;
+
 /// The largest absolute edge weight (PyMatching's `MAX_USER_EDGE_WEIGHT`).
 pub const MAX_EDGE_WEIGHT: f64 = ((1u32 << 24) - 1) as f64;
 
@@ -148,75 +157,31 @@ impl Matching {
     }
 
     fn load_dem(dem: &Dem, correlations: bool) -> Result<Matching, String> {
-        let mut m = Graph::default();
-        let mut joint = JointProbabilities::new();
-        let (mut num_detectors, mut num_observables, mut shift) = (0u64, 0u64, 0u64);
-        let mut dets = Vec::new();
-        let mut obs = Vec::new();
-        // `repeat` blocks are expanded in order, as Stim's `flattened` does.
-        let flat;
-        let dem = if dem.has_repeats() {
-            flat = dem.flattened();
-            &flat
-        } else {
-            dem
-        };
-        for inst in &dem.instructions {
-            match inst {
-                DemInstruction::Error {
-                    probability: p,
-                    targets,
-                    ..
-                } => {
-                    let p = *p;
-                    if correlations {
-                        for &t in targets {
-                            if t != SEPARATOR && t & OBSERVABLE_BIT == 0 {
-                                num_detectors = num_detectors.max(t + shift + 1);
-                            } else if t != SEPARATOR {
-                                let k = t & !OBSERVABLE_BIT;
-                                num_observables = num_observables.max(k + 1);
-                            }
-                        }
-                        m.add_correlated_dem_error(p, targets, shift, &mut joint)?;
-                        continue;
-                    }
-                    for &t in targets {
-                        if t == SEPARATOR {
-                            if p > 0.0 {
-                                m.add_dem_error(p, &dets, &obs)?;
-                                dets.clear();
-                                obs.clear();
-                            }
-                        } else if t & OBSERVABLE_BIT != 0 {
-                            let k = t & !OBSERVABLE_BIT;
-                            num_observables = num_observables.max(k + 1);
-                            obs.push(k as usize);
-                        } else {
-                            num_detectors = num_detectors.max(t + shift + 1);
-                            dets.push((t + shift) as usize);
-                        }
-                    }
-                    if p > 0.0 {
-                        m.add_dem_error(p, &dets, &obs)?;
-                    }
-                    dets.clear();
-                    obs.clear();
-                }
-                DemInstruction::Detector { target, .. } => {
-                    num_detectors = num_detectors.max(target + shift + 1);
-                }
-                DemInstruction::LogicalObservable { target, .. } => {
-                    num_observables = num_observables.max((target & !OBSERVABLE_BIT) + 1);
-                }
-                DemInstruction::ShiftDetectors { shift: s, .. } => shift += s,
-                DemInstruction::Repeat { .. } => unreachable!("flattened above"),
-            }
+        let size = expanded_len(dem);
+        if size > MAX_EXPANDED_INSTRUCTIONS as u128 {
+            return Err(format!(
+                "The detector error model expands to {size} instructions, more than the \
+                 {MAX_EXPANDED_INSTRUCTIONS} supported."
+            ));
         }
-        m.num_nodes = m.num_nodes.max(num_detectors as usize);
-        m.num_observables = m.num_observables.max(num_observables as usize);
+        let mut loader = DemLoader {
+            graph: Graph::default(),
+            joint: JointProbabilities::new(),
+            correlations,
+            num_detectors: 0,
+            num_observables: 0,
+            shift: 0,
+            dets: Vec::new(),
+            obs: Vec::new(),
+        };
+        // `repeat` blocks are walked in order, as Stim's `flattened` expands them, without
+        // building the expanded model.
+        loader.walk(dem)?;
+        let mut m = loader.graph;
+        m.num_nodes = m.num_nodes.max(loader.num_detectors as usize);
+        m.num_observables = m.num_observables.max(loader.num_observables as usize);
         if correlations {
-            m.populate_implied_weights(&joint);
+            m.populate_implied_weights(&loader.joint);
             m.correlations = true;
         } else {
             m.loaded_without_correlations = true;
@@ -239,6 +204,12 @@ impl Matching {
         probability: Option<f64>,
         merge: MergeStrategy,
     ) -> Result<(), String> {
+        if v > MAX_NODE_INDEX {
+            // `v` would otherwise read as the boundary.
+            return Err(format!(
+                "Edge ({u}, {v}) has a node past the largest supported index {MAX_NODE_INDEX}."
+            ));
+        }
         self.solver = None;
         Arc::make_mut(&mut self.graph).add(u, v, observables, weight, probability, merge)
     }
@@ -262,7 +233,7 @@ impl Matching {
         let g = Arc::make_mut(&mut self.graph);
         g.boundary = nodes.iter().copied().collect();
         if let Some(&max) = g.boundary.iter().next_back() {
-            g.num_nodes = g.num_nodes.max(max + 1);
+            g.num_nodes = g.num_nodes.max(max.saturating_add(1));
         }
         self.solver = None;
     }
@@ -343,6 +314,20 @@ impl Matching {
             ));
         }
         let n = self.graph.num_nodes;
+        if n > MAX_NODE_INDEX + 1 {
+            return Err(format!(
+                "Node {} is past the largest supported index {MAX_NODE_INDEX}.",
+                n - 1
+            ));
+        }
+        // Adjacency slots are indexed by u32: two per edge.
+        if self.graph.edges.len() > (u32::MAX / 2) as usize {
+            return Err(format!(
+                "{} edges: more than {} are not supported.",
+                self.graph.edges.len(),
+                u32::MAX / 2
+            ));
+        }
         let nc = self.normalising_constant()?;
         let mut adjacency: Vec<Vec<(u32, u32, u64)>> = vec![Vec::new(); n];
         let mut negative_events = BTreeSet::new();
@@ -701,10 +686,34 @@ impl Graph {
         probability: Option<f64>,
         merge: MergeStrategy,
     ) -> Result<(), String> {
+        let name = || {
+            if v == BOUNDARY {
+                format!("({u}, boundary)")
+            } else {
+                format!("({u}, {v})")
+            }
+        };
+        if u > MAX_NODE_INDEX || (v != BOUNDARY && v > MAX_NODE_INDEX) {
+            return Err(format!(
+                "Edge {} has a node past the largest supported index {MAX_NODE_INDEX}.",
+                name()
+            ));
+        }
+        if weight.is_nan() {
+            return Err(format!("Edge {} has weight NaN.", name()));
+        }
+        if probability.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+            return Err(format!(
+                "Edge {} has error probability {}, not between 0 and 1.",
+                name(),
+                probability.unwrap()
+            ));
+        }
         if weight.abs() > MAX_EDGE_WEIGHT {
             return Err(format!(
-                "Weight {weight} of edge ({u}, {v}) exceeds maximum edge weight {MAX_EDGE_WEIGHT} \
-                 and has not been added to the matching graph."
+                "Weight {weight} of edge {} exceeds maximum edge weight {MAX_EDGE_WEIGHT} \
+                 and has not been added to the matching graph.",
+                name()
             ));
         }
         let p = probability.unwrap_or(-1.0);
@@ -760,8 +769,128 @@ impl Graph {
 
     fn count_observables(&mut self, observables: &[usize]) {
         if let Some(&k) = observables.iter().max() {
-            self.num_observables = self.num_observables.max(k + 1);
+            self.num_observables = self.num_observables.max(k.saturating_add(1));
         }
+    }
+}
+
+/// Instructions of a model with `repeat` blocks expanded (saturating).
+fn expanded_len(dem: &Dem) -> u128 {
+    dem.instructions
+        .iter()
+        .map(|i| match i {
+            DemInstruction::Repeat { count, body, .. } => {
+                (*count as u128).saturating_mul(expanded_len(body))
+            }
+            _ => 1,
+        })
+        .fold(0, u128::saturating_add)
+}
+
+/// Builds a graph from a detector error model, instruction by instruction.
+struct DemLoader {
+    graph: Graph,
+    joint: JointProbabilities,
+    correlations: bool,
+    num_detectors: u64,
+    num_observables: u64,
+    shift: u64,
+    dets: Vec<usize>,
+    obs: Vec<usize>,
+}
+
+impl DemLoader {
+    /// The node of detector target `t`, after the current shift.
+    fn detector(&mut self, t: u64) -> Result<usize, String> {
+        let d = t
+            .checked_add(self.shift)
+            .filter(|&d| d <= MAX_NODE_INDEX as u64)
+            .ok_or_else(|| {
+                format!(
+                    "Detector D{t} (shifted by {}) is past the largest supported index \
+                     {MAX_NODE_INDEX}.",
+                    self.shift
+                )
+            })?;
+        self.num_detectors = self.num_detectors.max(d + 1);
+        Ok(d as usize)
+    }
+
+    fn observable(&mut self, t: u64) -> usize {
+        let k = t & !OBSERVABLE_BIT;
+        self.num_observables = self.num_observables.max(k + 1);
+        k as usize
+    }
+
+    fn walk(&mut self, dem: &Dem) -> Result<(), String> {
+        for inst in &dem.instructions {
+            match inst {
+                DemInstruction::Error {
+                    probability: p,
+                    targets,
+                    ..
+                } => self.error(*p, targets)?,
+                DemInstruction::Detector { target, .. } => {
+                    self.detector(*target)?;
+                }
+                DemInstruction::LogicalObservable { target, .. } => {
+                    self.observable(*target);
+                }
+                DemInstruction::ShiftDetectors { shift, .. } => {
+                    self.shift = self.shift.checked_add(*shift).ok_or_else(|| {
+                        "The detector shift overflows a 64-bit integer.".to_string()
+                    })?;
+                }
+                DemInstruction::Repeat { count, body, .. } => {
+                    for _ in 0..*count {
+                        self.walk(body)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn error(&mut self, p: f64, targets: &[u64]) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(format!("Error probability {p} is not between 0 and 1."));
+        }
+        if self.correlations {
+            // Checks every detector and counts the observables; the graph applies the
+            // shift itself.
+            for &t in targets {
+                if t == SEPARATOR {
+                } else if t & OBSERVABLE_BIT != 0 {
+                    self.observable(t);
+                } else {
+                    self.detector(t)?;
+                }
+            }
+            return self
+                .graph
+                .add_correlated_dem_error(p, targets, self.shift, &mut self.joint);
+        }
+        for &t in targets {
+            if t == SEPARATOR {
+                if p > 0.0 {
+                    self.graph.add_dem_error(p, &self.dets, &self.obs)?;
+                    self.dets.clear();
+                    self.obs.clear();
+                }
+            } else if t & OBSERVABLE_BIT != 0 {
+                let k = self.observable(t);
+                self.obs.push(k);
+            } else {
+                let d = self.detector(t)?;
+                self.dets.push(d);
+            }
+        }
+        if p > 0.0 {
+            self.graph.add_dem_error(p, &self.dets, &self.obs)?;
+        }
+        self.dets.clear();
+        self.obs.clear();
+        Ok(())
     }
 }
 

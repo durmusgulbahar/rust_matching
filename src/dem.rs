@@ -219,9 +219,12 @@ impl Dem {
                 rest
             };
             let tokens: Vec<&str> = rest.split_whitespace().collect();
+            // Ids at or above 2^63 would collide with the observable bit and the separator.
             let number = |t: &str| {
                 t.parse::<u64>()
-                    .map_err(|_| err(format!("bad number '{t}'")))
+                    .ok()
+                    .filter(|&x| x < OBSERVABLE_BIT)
+                    .ok_or_else(|| err(format!("bad number '{t}'")))
             };
             let target = |t: &str| -> Result<u64, String> {
                 if t == "^" {
@@ -236,8 +239,14 @@ impl Dem {
             };
             let inst = match name.as_str() {
                 "error" => {
-                    if args.len() != 1 || !(0.0..=1.0).contains(&args[0]) {
+                    if args.len() != 1 {
                         return Err(err("error takes one probability".into()));
+                    }
+                    if !(0.0..=1.0).contains(&args[0]) {
+                        return Err(err(format!(
+                            "error probability {} is not between 0 and 1",
+                            args[0]
+                        )));
                     }
                     let targets = tokens
                         .iter()
