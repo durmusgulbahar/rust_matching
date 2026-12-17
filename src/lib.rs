@@ -496,7 +496,7 @@ impl Matching {
     /// `k`) and its weight.
     pub fn decode_with_weight(&mut self, detection_events: &[usize]) -> Result<(u64, f64), String> {
         let s = self.solver()?;
-        let res = s.decode(detection_events)?;
+        let res = s.decode(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
     }
 
@@ -520,7 +520,7 @@ impl Matching {
         detection_events: &[usize],
     ) -> Result<(u64, f64), String> {
         let s = self.solver()?;
-        let res = s.decode_correlated(detection_events)?;
+        let res = s.decode_correlated(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
     }
 
@@ -535,7 +535,9 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<Vec<(usize, Option<usize>)>, String> {
-        let edges = self.solver()?.decode_to_edges(detection_events)?;
+        let edges = self
+            .solver()?
+            .decode_to_edges(&ascending(detection_events))?;
         Ok(edges_out(edges))
     }
 
@@ -546,7 +548,7 @@ impl Matching {
     ) -> Result<Vec<(usize, Option<usize>)>, String> {
         let edges = self
             .solver()?
-            .decode_to_edges_correlated(detection_events)?;
+            .decode_to_edges_correlated(&ascending(detection_events))?;
         Ok(edges_out(edges))
     }
 }
@@ -760,6 +762,19 @@ impl Graph {
         if let Some(&k) = observables.iter().max() {
             self.num_observables = self.num_observables.max(k + 1);
         }
+    }
+}
+
+/// The events in ascending order, the order PyMatching decodes them in (its syndromes
+/// are dense arrays). Ties between equally good matchings are broken by that order, so
+/// sorting makes the answer independent of the order the caller gives them in.
+fn ascending(events: &[usize]) -> std::borrow::Cow<'_, [usize]> {
+    if events.is_sorted() {
+        std::borrow::Cow::Borrowed(events)
+    } else {
+        let mut v = events.to_vec();
+        v.sort_unstable();
+        std::borrow::Cow::Owned(v)
     }
 }
 
