@@ -44,10 +44,12 @@ use std::sync::Arc;
 /// node". Memory grows with the largest index used, not the number of nodes.
 pub const MAX_NODE_INDEX: usize = u32::MAX as usize - 1;
 
-/// The most instructions a detector error model may expand to, `repeat` blocks counted in
-/// full. Far beyond any real model; above it, loading would take too long or run out of
-/// memory, so it is refused.
-pub const MAX_EXPANDED_INSTRUCTIONS: u64 = u32::MAX as u64;
+/// The most steps loading a detector error model may take: one per instruction with
+/// `repeat` blocks expanded, plus one per iteration of each block, even an empty one.
+/// 2^30 is about 100 times a distance-25 memory experiment of 1000 rounds. Loading takes
+/// some 10^7 to 10^8 steps a second, so a model above the limit is refused rather than
+/// loaded for minutes.
+pub const MAX_LOAD_STEPS: u64 = 1 << 30;
 
 /// The largest absolute edge weight (PyMatching's `MAX_USER_EDGE_WEIGHT`).
 pub const MAX_EDGE_WEIGHT: f64 = ((1u32 << 24) - 1) as f64;
@@ -158,10 +160,10 @@ impl Matching {
 
     fn load_dem(dem: &Dem, correlations: bool) -> Result<Matching, String> {
         let size = expanded_len(dem);
-        if size > MAX_EXPANDED_INSTRUCTIONS as u128 {
+        if size > MAX_LOAD_STEPS as u128 {
             return Err(format!(
-                "The detector error model expands to {size} instructions, more than the \
-                 {MAX_EXPANDED_INSTRUCTIONS} supported."
+                "The detector error model takes {size} steps to load, `repeat` blocks \
+                 expanded: more than the {MAX_LOAD_STEPS} supported."
             ));
         }
         let mut loader = DemLoader {
@@ -298,11 +300,18 @@ impl Matching {
                 "maximum absolute edge weight of {MAX_EDGE_WEIGHT} exceeded."
             ));
         }
-        Ok(if all_integral {
-            1.0
-        } else {
-            MAX_EDGE_WEIGHT / max_abs
-        })
+        if all_integral {
+            return Ok(1.0);
+        }
+        let nc = MAX_EDGE_WEIGHT / max_abs;
+        if !nc.is_finite() {
+            // Every weight is below about 1e-301: scaling them to integers overflows.
+            return Err(format!(
+                "The largest absolute edge weight, {max_abs:e}, is too small to scale to \
+                 integer weights."
+            ));
+        }
+        Ok(nc)
     }
 
     /// Builds the decoder (PyMatching's `to_matching_graph` + `Mwpm`).
@@ -774,14 +783,16 @@ impl Graph {
     }
 }
 
-/// Instructions of a model with `repeat` blocks expanded (saturating).
+/// Steps taken when walking a model, `repeat` blocks counted in full (saturating): one
+/// per instruction, and one per iteration of a block on top of its body, so that empty
+/// or nested blocks still cost their iterations.
 fn expanded_len(dem: &Dem) -> u128 {
     dem.instructions
         .iter()
         .map(|i| match i {
-            DemInstruction::Repeat { count, body, .. } => {
-                (*count as u128).saturating_mul(expanded_len(body))
-            }
+            DemInstruction::Repeat { count, body, .. } => (*count as u128)
+                .saturating_mul(expanded_len(body).saturating_add(1))
+                .saturating_add(1),
             _ => 1,
         })
         .fold(0, u128::saturating_add)

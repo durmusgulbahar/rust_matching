@@ -1,0 +1,36 @@
+[package]
+name = "rust_matching-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+rust_matching = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "dem_text"
+path = "fuzz_targets/dem_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dem_struct"
+path = "fuzz_targets/dem_struct.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph"
+path = "fuzz_targets/graph.rs"
+test = false
+doc = false
+bench = false

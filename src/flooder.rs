@@ -239,7 +239,9 @@ pub(crate) struct RegionEdge {
 pub(crate) struct Node {
     pub region_that_arrived: u32,
     pub region_that_arrived_top: u32,
-    pub wrapped_radius_cached: i32,
+    /// 64-bit: PyMatching's `int32_t` overflows once a region grows past 2^31, and
+    /// decoding then never ends.
+    pub wrapped_radius_cached: i64,
     pub reached_from_source: u32,
     pub observables_crossed: u64,
     pub radius_of_arrival: i64,
@@ -496,10 +498,10 @@ impl Solver {
         }
         self.regions[node.region_that_arrived_top as usize]
             .radius
-            .plus(node.wrapped_radius_cached as i64)
+            .plus(node.wrapped_radius_cached)
     }
 
-    fn compute_wrapped_radius(&self, n: u32) -> i32 {
+    fn compute_wrapped_radius(&self, n: u32) -> i64 {
         let node = &self.nodes[n as usize];
         if node.reached_from_source == NONE {
             return 0;
@@ -510,7 +512,7 @@ impl Solver {
             total += self.regions[r as usize].radius.y();
             r = self.regions[r as usize].blossom_parent;
         }
-        (total - node.radius_of_arrival) as i32
+        total - node.radius_of_arrival
     }
 
     pub fn heir_region_on_shatter(&self, n: u32) -> u32 {

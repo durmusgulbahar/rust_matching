@@ -110,12 +110,32 @@ fn bad_graphs_fail_to_decode() {
             m.decode(&[0, 1]).map(|_| ())
         },
     );
+    // Found by cargo-fuzz: subnormal weights overflowed the scaling to integers.
+    for w in [3.36e-322, -1e-305, f64::from_bits(1)] {
+        expect(&format!("weight {w:e} alone"), "too small", move || {
+            let mut m = Matching::new();
+            m.add_boundary_edge(0, &[], w, None, MergeStrategy::Disallow)?;
+            m.decode(&[0]).map(|_| ())
+        });
+    }
     expect("correlated decoding of a plain DEM", "", || {
         let dem: Dem = "error(0.1) D0 D1".parse()?;
         Matching::from_dem(&dem)?
             .decode_correlated(&[0, 1])
             .map(|_| ())
     });
+}
+
+#[test]
+fn tiny_weights_next_to_normal_ones_are_fine() {
+    let mut m = Matching::new();
+    m.add_edge(0, 1, &[0], 1e-310, None, MergeStrategy::Disallow)
+        .unwrap();
+    m.add_boundary_edge(1, &[1], 2.5, None, MergeStrategy::Disallow)
+        .unwrap();
+    // Weights are scaled to integers, as in PyMatching: 1e-310 rounds to 0.
+    assert_eq!(m.decode_with_weight(&[0, 1]).unwrap(), (1, 0.0));
+    assert_eq!(m.decode(&[0]).unwrap(), 0b11);
 }
 
 #[test]
@@ -209,11 +229,17 @@ fn bad_detector_error_models_are_refused() {
              shift_detectors 9\nerror(0.1) D0",
             "overflows",
         ),
-        ("repeat 1000000000000 {\nerror(0.1) D0\n}", "expands to"),
+        ("repeat 1000000000000 {\nerror(0.1) D0\n}", "steps to load"),
         (
             "repeat 100000 {\nrepeat 100000 {\nerror(0.1) D0\n}\n}",
-            "expands to",
+            "steps to load",
         ),
+        // Found by cargo-fuzz: empty blocks still cost their iterations.
+        (
+            "repeat 255 {\nrepeat 255 {\nrepeat 255 {\nrepeat 255 {\nrepeat 0 {\n}\n}\n}\n}\n}",
+            "steps to load",
+        ),
+        ("repeat 100000 {\nrepeat 100000 {\n}\n}", "steps to load"),
         ("repeat 2 {\nerror(0.1) D0", "not closed"),
         ("}", "}"),
         ("detector L0", "D target"),
@@ -230,5 +256,82 @@ fn bad_detector_error_models_are_refused() {
     for text in ["error(0) D0 D1", "", "repeat 0 {\nerror(0.1) D0\n}"] {
         let m = Matching::from_dem(&text.parse().unwrap()).unwrap();
         assert_eq!(m.num_edges(), 0, "{text:?}");
+    }
+}
+
+/// A path of `n` edges of weight `w`, nodes 0..=n.
+fn path(n: usize, w: f64) -> Matching {
+    let mut m = Matching::new();
+    for i in 0..n {
+        m.add_edge(i, i + 1, &[0], w, None, MergeStrategy::Disallow)
+            .unwrap();
+    }
+    m
+}
+
+/// Found by cargo-fuzz: a region growing past 2^31 (about 64 edges at the largest weight)
+/// overflowed the node's cached radius (an `int32_t` in PyMatching too), and decoding never
+/// ended. Now long paths at the largest weight decode, or fail, as short ones do.
+#[test]
+fn regions_grow_past_two_to_the_31() {
+    for n in [64, 65, 66, 67, 200, 1000] {
+        for w in [MAX_EDGE_WEIGHT, 1.05] {
+            // An odd syndrome on a path without a boundary has no matching.
+            expect(
+                &format!("one event, {n} edges"),
+                "No perfect matching",
+                move || path(n, w).decode(&[n]).map(|_| ()),
+            );
+            // Both ends: matched along the whole path.
+            let r = error_of_or_value(move || path(n, w).decode_to_edges(&[0, n]));
+            assert_eq!(r.len(), n, "{n} edges of weight {w}");
+            let mut m = path(n, MAX_EDGE_WEIGHT);
+            assert_eq!(
+                m.decode_with_weight(&[0, n]).unwrap(),
+                (n as u64 % 2, n as f64 * MAX_EDGE_WEIGHT)
+            );
+        }
+    }
+}
+
+/// The same bug in a realistic shape: one event in the middle of a long line with a
+/// boundary at each end and uniform non-integer weights (a repetition code of distance
+/// 140 from a detector error model). PyMatching 2.4 hangs here.
+#[test]
+fn an_event_far_from_the_boundary_decodes() {
+    // (nodes, weight, event): the event is k + 1 edges from the left boundary (observable
+    // 0) and n - k from the right.
+    for (n, w, k) in [
+        (140, 2.3, 70),
+        (300, 6.9, 149),
+        (2000, 0.5, 1000),
+        (2000, 0.5, 998),
+    ] {
+        let toward_left = k + 1 < n - k;
+        let r = error_of_or_value(move || {
+            let mut m = Matching::new();
+            m.add_boundary_edge(0, &[0], w, None, MergeStrategy::Disallow)?;
+            for i in 0..n - 1 {
+                m.add_edge(i, i + 1, &[], w, None, MergeStrategy::Disallow)?;
+            }
+            m.add_boundary_edge(n - 1, &[], w, None, MergeStrategy::Disallow)?;
+            Ok((m.decode(&[k])?, toward_left))
+        });
+        assert_eq!(r.0, r.1 as u64, "line of {n}");
+    }
+}
+
+/// Runs `f` with a time limit, panics caught; its value.
+fn error_of_or_value<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Err(_) => panic!("no answer within 10 s"),
+        Ok(Err(_)) => panic!("panicked"),
+        Ok(Ok(r)) => r.unwrap(),
     }
 }

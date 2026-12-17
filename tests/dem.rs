@@ -1,16 +1,9 @@
-//! The `.dem` parser and `flattened`. The parser is checked against Stim's output in the
-//! Rusq repository (982 folded models); here: syntax, errors and flattening by hand.
+//! The `.dem` parser and loading of `repeat` blocks. The parser is checked against Stim's
+//! output in the Rusq repository (982 folded models); here: syntax, errors and a model
+//! written out by hand.
 
 use rust_matching::dem::{OBSERVABLE_BIT, SEPARATOR};
 use rust_matching::{Dem, DemInstruction, Matching};
-
-fn err(p: f64, targets: &[u64]) -> DemInstruction {
-    DemInstruction::Error {
-        probability: p,
-        targets: targets.to_vec(),
-        tag: String::new(),
-    }
-}
 
 #[test]
 fn parses_stim_syntax() {
@@ -59,44 +52,39 @@ fn rejects_bad_input() {
 }
 
 #[test]
-fn flattening_applies_shifts_and_repeats() {
-    let dem: Dem = "error(0.1) D0\nrepeat 3 {\n error(0.2) D0 D1 L0\n detector(1, 2) D1\n \
-                    shift_detectors(0, 1) 1\n}\nerror(0.3) D0"
+fn repeats_and_shifts_load_as_written_out() {
+    let folded: Dem = "error(0.1) D0\nrepeat 3 {\n error(0.2) D0 D1 L0\n detector(1, 2) D1\n \
+                       shift_detectors(0, 1) 1\n}\nerror(0.3) D0"
         .parse()
         .unwrap();
-    let flat = dem.flattened();
-    let errors: Vec<&DemInstruction> = flat
-        .instructions
-        .iter()
-        .filter(|i| matches!(i, DemInstruction::Error { .. }))
-        .collect();
-    assert_eq!(
-        errors,
-        vec![
-            &err(0.1, &[0]),
-            &err(0.2, &[0, 1, OBSERVABLE_BIT]),
-            &err(0.2, &[1, 2, OBSERVABLE_BIT]),
-            &err(0.2, &[2, 3, OBSERVABLE_BIT]),
-            &err(0.3, &[3]),
-        ]
-    );
-    assert!(flat.instructions.iter().any(|i| *i
-        == DemInstruction::Detector {
-            coords: vec![1.0, 4.0],
-            target: 3,
-            tag: String::new()
-        }));
-    // The folded and the flat model give the same decoder.
-    let mut a = Matching::from_dem(&dem).unwrap();
-    let mut b = Matching::from_dem(&flat).unwrap();
-    assert_eq!(
-        (a.num_detectors(), a.num_edges()),
-        (b.num_detectors(), b.num_edges())
-    );
-    for events in [vec![0], vec![1, 3], vec![0, 1, 2, 3], vec![2]] {
+    // The same model by hand, shifts applied: the third block ends at shift 3.
+    let flat: Dem = "error(0.1) D0\nerror(0.2) D0 D1 L0\nerror(0.2) D1 D2 L0\n\
+                     error(0.2) D2 D3 L0\nerror(0.3) D3\ndetector D3"
+        .parse()
+        .unwrap();
+    for correlations in [false, true] {
+        let load = |d: &Dem| {
+            if correlations {
+                Matching::from_dem_with_correlations(d).unwrap()
+            } else {
+                Matching::from_dem(d).unwrap()
+            }
+        };
+        let (mut a, mut b) = (load(&folded), load(&flat));
         assert_eq!(
-            a.decode_with_weight(&events).unwrap(),
-            b.decode_with_weight(&events).unwrap()
+            (a.num_detectors(), a.num_edges(), a.num_observables()),
+            (b.num_detectors(), b.num_edges(), b.num_observables())
         );
+        assert_eq!(a.num_detectors(), 4);
+        for events in [vec![0], vec![1, 3], vec![0, 1, 2, 3], vec![2], vec![3]] {
+            assert_eq!(
+                a.decode_to_edges(&events).unwrap(),
+                b.decode_to_edges(&events).unwrap()
+            );
+            assert_eq!(
+                a.decode_with_weight(&events).unwrap(),
+                b.decode_with_weight(&events).unwrap()
+            );
+        }
     }
 }
