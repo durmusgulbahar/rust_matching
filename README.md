@@ -116,35 +116,45 @@ Results below the threshold are unchanged, bit for bit.
 - PyMatching's Linux x86-64 wheel matches rust_matching bit for bit.
 
 ## Performance
-Rotated surface code memory experiments (d rounds, uniform circuit noise p). Stim samples
-the shots; both decoders decode the same shots, one thread each, best of 3. Predictions
-are identical on every shot. Apple M3, stim 1.16.0, PyMatching 2.4.0, 2026-12-17:
+`benches/detailed.py` compares the two on the same Stim shots, one thread each:
+- rotated surface code (d 5–25, p 0.0005–0.01), unrotated surface code, repetition code
+  up to d = 401;
+- plain and correlated decoding;
+- load time, memory, latency and threads.
 
-| d | p | mode | PyMatching µs/shot | rust_matching µs/shot | ratio |
-|---|---|---|---|---|---|
-| 5 | 0.001 | plain | 0.25 | 0.22 | 0.87 |
-| 5 | 0.001 | correlated | 0.63 | 0.59 | 0.94 |
-| 9 | 0.001 | plain | 1.63 | 1.37 | 0.84 |
-| 9 | 0.001 | correlated | 4.37 | 4.18 | 0.96 |
-| 13 | 0.001 | plain | 5.15 | 4.43 | 0.86 |
-| 13 | 0.001 | correlated | 14.05 | 12.92 | 0.92 |
-| 17 | 0.001 | plain | 11.85 | 10.29 | 0.87 |
-| 17 | 0.001 | correlated | 34.52 | 29.58 | 0.86 |
-| 21 | 0.001 | plain | 23.31 | 20.46 | 0.88 |
-| 21 | 0.001 | correlated | 78.50 | 58.27 | 0.74 |
-| 9 | 0.01 | plain | 33.81 | 36.40 | 1.08 |
-| 9 | 0.01 | correlated | 83.40 | 85.86 | 1.03 |
-| 21 | 0.005 | plain | 209.75 | 211.48 | 1.01 |
-| 21 | 0.005 | correlated | 563.74 | 500.03 | 0.89 |
+Full reports: [`benches/results`](benches/results). Predictions were identical in all
+252 measurements (84 per platform).
 
-At low noise rust_matching is 5–26% faster. At high noise (p ≥ 0.005, plain) the two are
-within 8%.
+Ratio = rust_matching time / PyMatching time, geometric mean [range] (below 1:
+rust_matching is faster):
+
+| platform | plain, p ≤ 0.002 | plain, p ≥ 0.005 | correlated, p ≤ 0.002 | correlated, p ≥ 0.005 | load time | memory |
+|---|---|---|---|---|---|---|
+| Apple M3 (macOS) | 0.79 [0.45–0.97] | 0.99 [0.49–1.09] | 0.81 [0.57–1.00] | 0.93 [0.48–1.08] | 0.46 | 0.48 |
+| AMD EPYC 9V74 (Linux, GitHub runner) | 0.81 [0.38–1.05] | 0.90 [0.47–1.07] | 0.80 [0.45–1.07] | 0.84 [0.37–1.09] | 0.41 | 0.51 |
+| Neoverse-V3 (Linux ARM64, GitHub runner) | 0.74 [0.54–1.00] | 0.81 [0.59–1.02] | 0.61 [0.43–1.01] | 0.64 [0.47–0.99] | 0.36 | 0.52 |
+
+- **Faster where models are large:** large distances, correlated decoding and long
+  repetition codes. Correlated d = 25 at p = 0.001 on the M3: 109 µs per shot against
+  173 µs.
+- **At high noise, plain decoding is about even:** up to 9% slower in some rows.
+- **About half the memory and under half the load time** for a decoder. For example, the
+  rotated d = 25 correlated decoder: 129 MB against 294 MB, built in 188 ms against
+  313 ms.
+- **Latency on the M3, rotated d = 25, p = 0.001, plain:** 36.5 µs median, 52 µs at
+  p99, 126 µs at worst.
+- **Threads:** a decoder clone per thread scales with physical cores. Rotated d = 21,
+  p = 0.001: 1.95× at 2 threads; at 4 threads, 3.0× on the M3 and 3.4× on the 4-core
+  ARM runner. PyMatching's `decode_batch` uses one thread.
+
+GitHub runners are shared, so their times are a rough guide. The median spread of
+repeats is 1–6%.
 
 To reproduce:
-- `python benches/compare_pymatching.py`: this table, on your machine (needs stim and
-  pymatching);
-- `cargo bench`: Criterion benchmarks of decoding (plain and correlated) and loading,
-  on the same models (`benches/data`, made by `gen_dems.py`).
+- `python benches/detailed.py`: the full report, on your machine (about 15 minutes;
+  needs stim and pymatching). The "Benchmarks" workflow runs it on Linux.
+- `python benches/compare_pymatching.py`: a quick table.
+- `cargo bench`: Criterion benchmarks of decoding and loading.
 
 ## Examples
 - `cargo run --release --example repetition_code`: a graph built edge by edge, sampled
