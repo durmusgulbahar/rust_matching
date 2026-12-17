@@ -1,0 +1,21 @@
+[package]
+name = "rust_matching"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Minimum-weight perfect matching decoder for quantum error correction: a Rust port of PyMatching 2's sparse blossom, bit-identical to PyMatching"
+license = "Apache-2.0"
+repository = "https://github.com/durmusgulbahar/rust_matching"
+readme = "README.md"
+keywords = ["qec", "decoder", "matching", "blossom", "quantum"]
+categories = ["science", "algorithms"]
+authors = ["Durmus Gulbahar"]
+# Fixtures stay in the repository, out of the package (crates.io allows 10 MB).
+exclude = ["tests/data", ".github"]
+# Not published yet: development and tests first (see the roadmap in the Rusq repository).
+publish = false
+
+[dev-dependencies]
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
