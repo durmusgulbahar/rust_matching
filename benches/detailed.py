@@ -70,7 +70,14 @@ for _ in range(int(repeats)):
     times.append(time.perf_counter() - start)
 masks = (pred.astype(np.uint64) << np.arange(pred.shape[1], dtype=np.uint64)).sum(axis=1)
 np.savetxt(out, masks, fmt="%d")
-print(json.dumps({"load_s": load_s, "decode_s": times}))
+result = {"load_s": load_s, "decode_s": times}
+try:  # Linux: this process's peak memory; ru_maxrss would carry over the parent's.
+    with open("/proc/self/status") as f:
+        kb = next(int(l.split()[1]) for l in f if l.startswith("VmHWM:"))
+    result["peak_rss_bytes"] = kb * 1024
+except OSError:
+    pass
+print(json.dumps(result))
 """
 
 
@@ -82,8 +89,11 @@ def run_child(args):
     p.returncode = os.waitstatus_to_exitcode(status)
     if p.returncode != 0:
         raise RuntimeError(f"{args[0]} failed: {err[-500:]}")
-    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return json.loads(out), rss
+    result = json.loads(out)
+    # On Linux, ru_maxrss carries the parent's peak over across exec: the child reports its
+    # own (VmHWM). On macOS, ru_maxrss (bytes) is the child's.
+    rss = result.get("peak_rss_bytes", usage.ru_maxrss)
+    return result, rss
 
 
 class Bench:
@@ -246,10 +256,12 @@ def render(r):
                 "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         rows = [s for s in speed if s["family"] == family]
         for plain, corr in zip(rows[::2], rows[1::2]):
+            # No failure in N shots says the rate is below about 3/N, not that it is 0.
+            ler = f"{plain['ler']:.2e}" if plain["ler"] else f"0 of {plain['shots']}"
             sp = max(plain["pm_spread"], plain["rs_spread"], corr["pm_spread"], corr["rs_spread"])
             out.append(
                 f"| {plain['d']} | {plain['p']} | {plain['detectors']} | {plain['shots']} | "
-                f"{plain['ler']:.2e} | {plain['pm_us']:.2f} | {plain['rs_us']:.2f} | "
+                f"{ler} | {plain['pm_us']:.2f} | {plain['rs_us']:.2f} | "
                 f"{plain['rs_us'] / plain['pm_us']:.2f} | {corr['pm_us']:.2f} | {corr['rs_us']:.2f} | "
                 f"{corr['rs_us'] / corr['pm_us']:.2f} | {sp:.0%} | "
                 f"{'yes' if plain['identical'] and corr['identical'] else 'NO'} |")

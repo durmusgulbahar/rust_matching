@@ -9,6 +9,7 @@
 //! prints a JSON line:
 //! - `load_s`: from model text to a ready decoder (parse, build, first decode);
 //! - `decode_s`: each repeat's time to unpack and decode every shot;
+//! - on Linux, `peak_rss_bytes`: the peak memory of this process (`VmHWM`);
 //! - with `--latency` (one thread): per-shot decoding times in nanoseconds, as
 //!   percentiles p50, p90, p99, p99.9 and the maximum, from the first repeat.
 //!
@@ -132,6 +133,18 @@ fn main() -> Result<(), String> {
         writeln!(out, "{p}").map_err(|e| e.to_string())?;
     }
     let mut json = format!("{{\"load_s\": {load_s}, \"decode_s\": {decode_s:?}");
+    // Linux: the peak memory of this program. (`ru_maxrss` from `wait4` would carry over the
+    // parent's peak across `exec`.)
+    if let Some(kb) = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        })
+    {
+        json += &format!(", \"peak_rss_bytes\": {}", kb * 1024);
+    }
     if !times.is_empty() {
         times.sort_unstable();
         let q = |f: f64| times[((times.len() - 1) as f64 * f).round() as usize];
