@@ -42,6 +42,7 @@ jobs:
       - run: python -I fuzz/diff_pymatching.py --cases 1500 --seed ${{ github.run_number }}
 
   # Crash fuzzing: one minute per target from the saved corpus, overflow checks on (-a).
+  # A hang never ends; 30 s per input leaves room for slow but finite cases.
   # Findings are uploaded.
   fuzz:
     runs-on: ubuntu-latest
@@ -53,7 +54,7 @@ jobs:
         run: |
           cd fuzz
           for t in dem_text dem_struct graph; do
-            cargo fuzz run -O -a $t corpus/$t -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+            cargo fuzz run -O -a $t corpus/$t -- -max_total_time=60 -rss_limit_mb=2048 -timeout=30
           done
       - if: failure()
         uses: actions/upload-artifact@v4

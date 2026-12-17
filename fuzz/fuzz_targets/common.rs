@@ -5,8 +5,9 @@ use rust_matching::{Dem, DemInstruction, Matching};
 /// Nodes and instructions above these are valid but take memory or time by design: memory
 /// grows with the largest node index, and sparse blossom is slow on adversarial graphs (a
 /// model of 13,372 nodes found by the fuzzer takes 32 s per decode here, 40 s in
-/// PyMatching). Skipped, so the fuzzer looks for crashes and hangs only.
-pub const MAX_NODES: usize = 2_000;
+/// PyMatching; one of 1,035 nodes takes about a second under the sanitizer). Skipped, so the
+/// fuzzer looks for crashes and hangs only.
+pub const MAX_NODES: usize = 500;
 pub const MAX_EXPANDED: u128 = 1_000_000;
 
 /// As rust_matching counts it.

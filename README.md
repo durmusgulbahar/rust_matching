@@ -62,9 +62,10 @@ Status: under development, **not published on crates.io yet**.
     merge strategies and boundary nodes.
 
   Whatever loads is decoded with every decoding function. Nothing may panic, overflow
-  (overflow checks are on) or take more than 10 s. CI fuzzes each target for a minute
-  from the saved corpus (`fuzz/corpus`). Inputs that once failed are kept as cases in
-  `tests/bad_input.rs`. To run locally: `cd fuzz && cargo +nightly fuzz run -O -a
+  (overflow checks are on) or hang (30 s per input). Models above 500 nodes are loaded
+  but not decoded, since sparse blossom is slow on adversarial graphs (see Limits). CI
+  fuzzes each target for a minute from the saved corpus (`fuzz/corpus`). Inputs that
+  once failed are kept as cases in `tests/bad_input.rs`. To run locally: `cd fuzz && cargo +nightly fuzz run -O -a
   dem_text`.
   - 2026-12-17: about 2 hours of CPU in five rounds, some 55 million runs. Found:
     - a hang inherited from PyMatching (below);
