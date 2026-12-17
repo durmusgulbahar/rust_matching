@@ -1,0 +1,35 @@
+# The detailed comparison with PyMatching (benches/detailed.py) on GitHub's Linux runners.
+# Started by hand: shared runners are noisy, so the numbers are a rough guide; the report
+# says which runner made them.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "Fewer configurations and repeats"
+        type: boolean
+        default: false
+
+jobs:
+  detailed:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install stim==1.16.0 pymatching==2.4.0 numpy
+      - run: lscpu | head -20
+      - run: python -I benches/detailed.py ${{ inputs.quick && '--quick' || '' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}
+          path: benches/results

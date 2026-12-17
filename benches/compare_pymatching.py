@@ -7,10 +7,12 @@ repository root, with stim 1.16.0 and pymatching 2.4.0:
 
     python benches/compare_pymatching.py [--shots-scale 1.0]
 
-Times are the best of 3 runs. PyMatching's covers `decode_batch` on bit-packed shots;
+Times are the best of 3 runs. For more (noise sweeps, other codes, memory, latency,
+threads), see `benches/detailed.py`. PyMatching's covers `decode_batch` on bit-packed shots;
 rust_matching's covers unpacking and decoding (`examples/decode_shots.rs`).
 """
 import argparse
+import json
 import os
 import platform
 import subprocess
@@ -32,7 +34,8 @@ def rust(binary, dem_path, shots_path, detectors, out_path, correlated):
     args = [binary, dem_path, shots_path, str(detectors), out_path]
     if correlated:
         args.append("correlated")
-    seconds = float(subprocess.run(args, check=True, capture_output=True, text=True).stdout)
+    out = subprocess.run(args, check=True, capture_output=True, text=True).stdout
+    seconds = json.loads(out)["decode_s"][0]
     with open(out_path) as f:
         return seconds, np.array([int(line) for line in f], dtype=np.uint64)
 
