@@ -27,8 +27,15 @@ Status: under development, **not published on crates.io yet**.
   graphs built edge by edge with every merge strategy. Predictions and weights are
   compared as exact doubles. Correlated matching is compared too: predictions, weights,
   solution edges in PyMatching's order, and refusals.
-- **Against brute force, independent of PyMatching:** small random graphs, every edge
-  subset enumerated, for every syndrome.
+- **Against exact oracles, independent of PyMatching:**
+  - Small random graphs: every edge subset is enumerated, for every syndrome.
+  - Larger graphs (`tests/oracle.rs`): shortest paths for every pair of nodes, and dynamic
+    programming over subsets of the detection events. This reaches non-planar graphs of
+    up to 60 nodes and syndromes of up to 18 events, with boundary edges, boundary nodes
+    and negative weights.
+  - Checked: the exact weight, the observables among every optimal answer's, and a
+    failure exactly when no correction exists.
+  - The oracle itself is checked against the enumeration.
 - **Differential fuzzing against PyMatching** (`fuzz/diff_pymatching.py`): random QEC
   circuits, detector error models (up to 64 observables, probabilities above 0.5,
   `repeat` blocks) and graphs (weights at the 2^24 limit, every merge strategy). Every

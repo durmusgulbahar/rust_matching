@@ -11,7 +11,7 @@ keywords = ["qec", "decoder", "matching", "blossom", "quantum"]
 categories = ["science", "algorithms"]
 authors = ["Durmus Gulbahar"]
 # Fixtures stay in the repository, out of the package (crates.io allows 10 MB).
-exclude = ["tests/data", ".github"]
+exclude = ["tests/data", "fuzz", ".github"]
 # Not published yet: development and tests first (see the roadmap in the Rusq repository).
 publish = false
 
