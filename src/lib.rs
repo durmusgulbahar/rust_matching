@@ -26,6 +26,7 @@
 //!
 //! Not ported yet: more than 64 observables (PyMatching's search-graph path), decoding
 //! to matched pairs.
+#![warn(missing_docs)]
 
 pub mod dem;
 mod flooder;
@@ -132,6 +133,8 @@ struct Graph {
 }
 
 impl Matching {
+    /// An empty graph, to fill with [`add_edge`](Self::add_edge) and
+    /// [`add_boundary_edge`](Self::add_boundary_edge).
     pub fn new() -> Matching {
         Matching::default()
     }
@@ -240,15 +243,19 @@ impl Matching {
         self.solver = None;
     }
 
+    /// Nodes: one past the largest node used, boundary nodes included.
     pub fn num_nodes(&self) -> usize {
         self.graph.num_nodes
     }
+    /// Nodes that are not boundary nodes.
     pub fn num_detectors(&self) -> usize {
         self.graph.num_nodes - self.graph.boundary.len()
     }
+    /// One past the largest observable used.
     pub fn num_observables(&self) -> usize {
         self.graph.num_observables
     }
+    /// Edges, boundary edges included.
     pub fn num_edges(&self) -> usize {
         self.graph.edges.len()
     }

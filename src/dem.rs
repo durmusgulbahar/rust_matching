@@ -8,12 +8,16 @@
 //! set ([`OBSERVABLE_BIT`]), and the separator `^` between decomposed parts is
 //! [`SEPARATOR`] (`u64::MAX`).
 
+/// Set in an observable target: `L k` is `k | OBSERVABLE_BIT`.
 pub const OBSERVABLE_BIT: u64 = 1 << 63;
+/// The `^` between the decomposed parts of an error.
 pub const SEPARATOR: u64 = u64::MAX;
 
+/// Whether target `t` is a detector (`D k` is `k`).
 pub fn is_detector(t: u64) -> bool {
     t & OBSERVABLE_BIT == 0
 }
+/// Whether target `t` is an observable.
 pub fn is_observable(t: u64) -> bool {
     t != SEPARATOR && t & OBSERVABLE_BIT != 0
 }
@@ -24,34 +28,53 @@ pub enum DemInstruction {
     /// An independent error mechanism. Targets are sorted inside each part;
     /// parts are separated by [`SEPARATOR`].
     Error {
+        /// The probability that the error happens.
         probability: f64,
+        /// Detectors and observables it flips, with separators.
         targets: Vec<u64>,
+        /// The tag in square brackets, or empty.
         tag: String,
     },
+    /// Declares a detector, with optional coordinates.
     Detector {
+        /// Coordinates, before shifts.
         coords: Vec<f64>,
+        /// The detector, before shifts.
         target: u64,
+        /// The tag in square brackets, or empty.
         tag: String,
     },
+    /// Declares a logical observable.
     LogicalObservable {
+        /// The observable, with [`OBSERVABLE_BIT`] set.
         target: u64,
+        /// The tag in square brackets, or empty.
         tag: String,
     },
+    /// Adds `shift` to the detectors (and `coords` to the coordinates) of what follows.
     ShiftDetectors {
+        /// Added to the coordinates of later detectors.
         coords: Vec<f64>,
+        /// Added to the ids of later detectors.
         shift: u64,
+        /// The tag in square brackets, or empty.
         tag: String,
     },
     /// `count` repetitions of `body`.
     Repeat {
+        /// How many times the body runs.
         count: u64,
+        /// The repeated instructions.
         body: Dem,
+        /// The tag in square brackets, or empty.
         tag: String,
     },
 }
 
+/// A detector error model: Stim's `.dem` instructions, `repeat` blocks kept folded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dem {
+    /// The instructions in order.
     pub instructions: Vec<DemInstruction>,
 }
 

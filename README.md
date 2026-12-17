@@ -19,7 +19,8 @@ let mut m = Matching::from_dem(&dem)?;
 let observables = m.decode(&[3, 17, 18])?; // fired detectors -> predicted flips (bit k = L k)
 ```
 
-Status: under development, **not published on crates.io yet**.
+Status: under development, **not published on crates.io yet**. See the
+[CHANGELOG](CHANGELOG.md).
 
 ## How it is tested
 - **Against PyMatching 2.4, exact** (`tests/matching.rs`, `tests/correlated.rs`): QEC
@@ -115,15 +116,40 @@ Results below the threshold are unchanged, bit for bit.
 - PyMatching's Linux x86-64 wheel matches rust_matching bit for bit.
 
 ## Performance
-Measured on an Apple M3, one thread, the same shots for both, identical predictions:
+Rotated surface code memory experiments (d rounds, uniform circuit noise p). Stim samples
+the shots; both decoders decode the same shots, one thread each, best of 3. Predictions
+are identical on every shot. Apple M3, stim 1.16.0, PyMatching 2.4.0, 2026-12-17:
 
-| surface code d | p | PyMatching µs/shot | rust_matching µs/shot |
-|---|---|---|---|
-| 5 | 0.001 | 0.25 | 0.21 |
-| 9 | 0.01 | 32.39 | 33.29 |
-| 17 | 0.001 | 11.77 | 9.47 |
-| 21 | 0.001 | 22.85 | 18.61 |
-| 21 | 0.005 | 200.62 | 200.95 |
+| d | p | mode | PyMatching µs/shot | rust_matching µs/shot | ratio |
+|---|---|---|---|---|---|
+| 5 | 0.001 | plain | 0.25 | 0.22 | 0.87 |
+| 5 | 0.001 | correlated | 0.63 | 0.59 | 0.94 |
+| 9 | 0.001 | plain | 1.63 | 1.37 | 0.84 |
+| 9 | 0.001 | correlated | 4.37 | 4.18 | 0.96 |
+| 13 | 0.001 | plain | 5.15 | 4.43 | 0.86 |
+| 13 | 0.001 | correlated | 14.05 | 12.92 | 0.92 |
+| 17 | 0.001 | plain | 11.85 | 10.29 | 0.87 |
+| 17 | 0.001 | correlated | 34.52 | 29.58 | 0.86 |
+| 21 | 0.001 | plain | 23.31 | 20.46 | 0.88 |
+| 21 | 0.001 | correlated | 78.50 | 58.27 | 0.74 |
+| 9 | 0.01 | plain | 33.81 | 36.40 | 1.08 |
+| 9 | 0.01 | correlated | 83.40 | 85.86 | 1.03 |
+| 21 | 0.005 | plain | 209.75 | 211.48 | 1.01 |
+| 21 | 0.005 | correlated | 563.74 | 500.03 | 0.89 |
+
+At low noise rust_matching is 5–26% faster. At high noise (p ≥ 0.005, plain) the two are
+within 8%.
+
+To reproduce:
+- `python benches/compare_pymatching.py`: this table, on your machine (needs stim and
+  pymatching);
+- `cargo bench`: Criterion benchmarks of decoding (plain and correlated) and loading,
+  on the same models (`benches/data`, made by `gen_dems.py`).
+
+## Examples
+- `cargo run --release --example repetition_code`: a graph built edge by edge, sampled
+  and decoded.
+- `examples/decode_shots.rs`: decodes a file of Stim's bit-packed shots.
 
 ## References
 - O. Higgott and C. Gidney, *Sparse Blossom: correcting a million errors per core

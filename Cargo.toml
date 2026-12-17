@@ -10,12 +10,26 @@ readme = "README.md"
 keywords = ["qec", "decoder", "matching", "blossom", "quantum"]
 categories = ["science", "algorithms"]
 authors = ["Durmus Gulbahar"]
-# Fixtures stay in the repository, out of the package (crates.io allows 10 MB).
-exclude = ["tests/data", "fuzz", ".github"]
+# Fixtures, and the tests and benchmarks that read them, stay in the repository, out of
+# the package (crates.io allows 10 MB).
+exclude = [
+    "tests/data",
+    "tests/matching.rs",
+    "tests/correlated.rs",
+    "benches",
+    "fuzz",
+    ".github",
+]
 # Not published yet: development and tests first (see the roadmap in the Rusq repository).
 publish = false
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+flate2 = "1"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bench]]
+name = "decode"
+harness = false

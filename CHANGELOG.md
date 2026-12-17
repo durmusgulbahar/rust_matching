@@ -1,0 +1,34 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+crate follows [semantic versioning](https://semver.org/).
+
+## [Unreleased]
+
+First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
+
+### Added
+- `Matching`: graphs built edge by edge (`add_edge`, `add_boundary_edge`, merge
+  strategies, boundary nodes) or from a detector error model (`from_dem`,
+  `from_dem_with_correlations`).
+- Decoding to observables, with the solution weight, and to edges. Correlated
+  (two-pass) matching.
+- `Dem`: Stim's `.dem` text, parsed. `repeat` blocks are walked, not expanded in memory.
+- Predictions and weights identical to PyMatching 2.4 on every shot (Linux x86-64; see
+  the README for platforms). Up to 64 observables.
+
+### Fixed, compared with PyMatching 2.4
+- Decoding no longer hangs once a region grows past 2^31. That is about 64 edges at the
+  largest weight; for example, one event 70 edges from the boundary of a distance-140
+  repetition code with non-integer weights. PyMatching keeps the cached radius in an
+  `int32_t`.
+- Ties no longer depend on the order of the detection events: events are sorted first.
+- Bad input returns an error where PyMatching accepts it silently or misbehaves:
+  - NaN weights;
+  - probabilities outside [0, 1];
+  - node indices past `MAX_NODE_INDEX`;
+  - weights too small to scale to integers;
+  - models taking more than `MAX_LOAD_STEPS` steps to load.
+
+### Not ported yet
+- More than 64 observables (PyMatching's search-graph path); decoding to matched pairs.

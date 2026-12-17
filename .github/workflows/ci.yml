@@ -29,6 +29,17 @@ jobs:
 
   # Random cases against PyMatching, compared bit for bit. Linux x86-64 is the exact
   # reference: PyMatching's wheel there does not fuse multiply-adds (see fuzz/).
+  # Docs build without warnings (missing docs, broken links); the package builds alone.
+  docs-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo package
+
   differential:
     runs-on: ubuntu-latest
     steps:
