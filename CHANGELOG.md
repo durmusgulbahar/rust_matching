@@ -28,6 +28,12 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   the flipped observables as a list. Past 64 the prediction is read off the solution's
   edges, as PyMatching does; `decode` and the other `u64` forms refuse such graphs.
 
+### Python (not on PyPI yet)
+- `python/`: a PyMatching-compatible `Matching` (`from_detector_error_model`,
+  `add_edge`, `decode`, `decode_batch` with bit-packed shots and predictions,
+  `decode_to_edges_array`, correlations) and sinter decoders
+  (`rust_matching.sinter_decoders()`).
+
 ### Fixed, compared with PyMatching 2.4
 - Decoding no longer hangs once a region grows past 2^31. That is about 64 edges at the
   largest weight; for example, one event 70 edges from the boundary of a distance-140

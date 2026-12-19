@@ -1,0 +1,20 @@
+[package]
+name = "rust_matching_py"
+description = "Python bindings of rust_matching, PyMatching-compatible"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/durmusgulbahar/rust_matching"
+publish = false
+
+# Built by maturin, outside the crate's own build, so that `cargo test` needs no Python.
+[workspace]
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+rust_matching = { path = ".." }
+pyo3 = "0.30"
+numpy = "0.30"

@@ -52,6 +52,21 @@ jobs:
       - run: cargo build --release --example diff_pymatching
       - run: python -I fuzz/diff_pymatching.py --cases 1500 --seed ${{ github.run_number }}
 
+  # The Python package, built from source and compared with PyMatching.
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cd python && cargo fmt --check && cargo clippy --release -- -D warnings
+      - run: pip install ./python pytest stim==1.16.0 sinter==1.16.0 pymatching==2.4.0
+      - run: pytest -q python/tests
+
   # Crash fuzzing: one minute per target from the saved corpus, overflow checks on (-a).
   # A hang never ends; 30 s per input leaves room for slow but finite cases.
   # Findings are uploaded.

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rust_matching"
+description = "Minimum-weight perfect matching for QEC: PyMatching's sparse blossom in Rust, the same predictions, a PyMatching-compatible API and a sinter decoder"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+license = "Apache-2.0"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+sinter = ["sinter>=1.12"]
+test = ["pytest", "stim", "sinter>=1.12", "pymatching==2.4.0"]
+
+[tool.maturin]
+python-source = "pysrc"
+module-name = "rust_matching._core"
+features = ["pyo3/extension-module"]

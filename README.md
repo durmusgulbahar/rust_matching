@@ -159,6 +159,12 @@ To reproduce:
 - `python benches/compare_pymatching.py`: a quick table.
 - `cargo bench`: Criterion benchmarks of decoding and loading.
 
+## Python
+
+[`python/`](python/README.md) holds Python bindings with PyMatching's `Matching` API and a
+decoder for sinter (`rust_matching.sinter_decoders()`). They are tested against PyMatching
+2.4, but not on PyPI yet.
+
 ## Examples
 - `cargo run --release --example repetition_code`: a graph built edge by edge, sampled
   and decoded.
