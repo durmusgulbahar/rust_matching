@@ -9,6 +9,7 @@
 
 use super::flooder::{Event, EventKind, NONE, Queue, Solver, Tracker};
 use super::mwpm::MatchingResult;
+use crate::Error;
 
 const FLIPPED: u8 = 1;
 
@@ -238,10 +239,11 @@ impl Solver {
         &mut self,
         src: u32,
         dst: u32,
-    ) -> Result<Vec<(u32, usize)>, String> {
+    ) -> Result<Vec<(u32, usize)>, Error> {
         let Some((n, k)) = self.search_run_until_collision(src, dst) else {
             self.search_reset();
-            return Err(format!("No path between nodes {src} and {dst}."));
+            // Unreachable after a successful matching: the matched nodes are connected.
+            return Err(Error::NoPerfectMatching);
         };
         let mut path = Vec::new();
         self.trace_back(n, &mut path);
@@ -268,7 +270,7 @@ impl Solver {
 
     /// PyMatching's `decode_detection_events_to_edges`: the edges of a minimum-weight
     /// solution as (node, neighbor or `NONE`), each once.
-    pub fn decode_to_edges(&mut self, events: &[usize]) -> Result<Vec<(u32, u32)>, String> {
+    pub fn decode_to_edges(&mut self, events: &[usize]) -> Result<Vec<(u32, u32)>, Error> {
         self.match_edges.clear();
         self.collect_match_edges = true;
         let res = self.decode(events);
@@ -340,21 +342,21 @@ impl Solver {
         }
     }
 
-    fn check_correlations_loaded(&self) -> Result<(), String> {
+    fn check_correlations_loaded(&self) -> Result<(), Error> {
         if self.search.loaded_without_correlations {
-            return Err(
+            return Err(Error::Unsupported(
                 "Attempting to decode with `enable_correlations=True`, however the decoder has \
                  not been configured to decode using correlations. Ensure that you also set \
                  `enable_correlations=True` when loading the stim circuit or detector error model."
                     .to_string(),
-            );
+            ));
         }
         Ok(())
     }
 
     /// Two-pass correlated matching: decode to edges, lower the weights of edges
     /// correlated with them, decode again.
-    pub fn decode_correlated(&mut self, events: &[usize]) -> Result<MatchingResult, String> {
+    pub fn decode_correlated(&mut self, events: &[usize]) -> Result<MatchingResult, Error> {
         self.check_correlations_loaded()?;
         let edges = self.decode_to_edges(events)?;
         self.reweight_for_edges(&edges);
@@ -367,7 +369,7 @@ impl Solver {
     pub fn decode_to_edges_correlated(
         &mut self,
         events: &[usize],
-    ) -> Result<Vec<(u32, u32)>, String> {
+    ) -> Result<Vec<(u32, u32)>, Error> {
         self.check_correlations_loaded()?;
         let edges = self.decode_to_edges(events)?;
         self.reweight_for_edges(&edges);

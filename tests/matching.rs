@@ -133,7 +133,9 @@ fn check_shot(
         }
         (Err(e), None) => {
             let expected = weight.as_str().unwrap();
-            if !(e.contains("No perfect matching") && expected.contains("No perfect matching")) {
+            if !(e.to_string().contains("No perfect matching")
+                && expected.contains("No perfect matching"))
+            {
                 return Err(format!(
                     "events {events:?}: error {e:?}, PyMatching {expected:?}"
                 ));
@@ -236,7 +238,9 @@ fn graph_shots_match_pymatching_exactly() {
                 refused += 1;
             } else if let Some(e) = &op.error {
                 let ours = r.expect_err(&case.name);
-                assert!(e.contains("already exists") && ours.contains("already exists"));
+                assert!(
+                    e.contains("already exists") && ours.to_string().contains("already exists")
+                );
                 refused += 1;
             } else {
                 r.unwrap();

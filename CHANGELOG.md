@@ -13,6 +13,11 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   `from_dem_with_correlations`).
 - Decoding to observables, with the solution weight, and to edges. Correlated
   (two-pass) matching.
+- `Error`: what went wrong, by kind (`Parse` with the line, `InvalidModel`,
+  `InvalidSyndrome`, `NoPerfectMatching`, `Unsupported`); messages worded as
+  PyMatching's where it has the same error.
+- `Matching::edge` and `Matching::edges` give an edge's weight, probability and
+  observables as an `EdgeData`.
 - `Dem`: Stim's `.dem` text, parsed. `repeat` blocks are walked, not expanded in memory.
 - Predictions and weights identical to PyMatching 2.4 on every shot (Linux x86-64; see
   the README for platforms). Up to 64 observables.

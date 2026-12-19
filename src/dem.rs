@@ -8,6 +8,8 @@
 //! set ([`OBSERVABLE_BIT`]), and the separator `^` between decomposed parts is
 //! [`SEPARATOR`] (`u64::MAX`).
 
+use crate::Error;
+
 /// Set in an observable target: `L k` is `k | OBSERVABLE_BIT`.
 pub const OBSERVABLE_BIT: u64 = 1 << 63;
 /// The `^` between the decomposed parts of an error.
@@ -83,11 +85,12 @@ impl Dem {
     /// `logical_observable`, `shift_detectors` and `repeat` blocks, with tags,
     /// arguments, `D`/`L` targets, `^` separators and `#` comments. Instruction names
     /// are case-insensitive, as in Stim.
-    pub fn from_dem_str(text: &str) -> Result<Dem, String> {
-        let mut stack: Vec<(Dem, u64, String)> = vec![(Dem::default(), 0, String::new())];
+    pub fn from_dem_str(text: &str) -> Result<Dem, Error> {
+        // Open blocks: body, count, tag and the line that opened it.
+        let mut stack: Vec<(Dem, u64, String, usize)> = vec![(Dem::default(), 0, String::new(), 0)];
         for (n, raw) in text.lines().enumerate() {
             let line = n + 1;
-            let err = |m: String| format!("line {line}: {m}");
+            let err = |message: String| Error::Parse { line, message };
             let rest = raw.trim_start();
             if rest.is_empty() || rest.starts_with('#') {
                 continue;
@@ -99,7 +102,7 @@ impl Dem {
                 if stack.len() == 1 {
                     return Err(err("'}' without an open repeat block".into()));
                 }
-                let (body, count, tag) = stack.pop().unwrap();
+                let (body, count, tag, _) = stack.pop().unwrap();
                 stack
                     .last_mut()
                     .unwrap()
@@ -163,7 +166,7 @@ impl Dem {
                     .filter(|&x| x < OBSERVABLE_BIT)
                     .ok_or_else(|| err(format!("bad number '{t}'")))
             };
-            let target = |t: &str| -> Result<u64, String> {
+            let target = |t: &str| -> Result<u64, Error> {
                 if t == "^" {
                     Ok(SEPARATOR)
                 } else if let Some(d) = t.strip_prefix('D') {
@@ -233,23 +236,26 @@ impl Dem {
                     let [count, "{"] = tokens[..] else {
                         return Err(err("expected 'repeat N {'".into()));
                     };
-                    stack.push((Dem::default(), number(count)?, tag));
+                    stack.push((Dem::default(), number(count)?, tag, line));
                     continue;
                 }
                 other => return Err(err(format!("unknown instruction '{other}'"))),
             };
             stack.last_mut().unwrap().0.instructions.push(inst);
         }
-        if stack.len() != 1 {
-            return Err("a repeat block was not closed".to_string());
+        if let [_, .., (_, _, _, line)] = stack[..] {
+            return Err(Error::Parse {
+                line,
+                message: "this repeat block was not closed".to_string(),
+            });
         }
         Ok(stack.pop().unwrap().0)
     }
 }
 
 impl std::str::FromStr for Dem {
-    type Err = String;
-    fn from_str(text: &str) -> Result<Dem, String> {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Dem, Error> {
         Dem::from_dem_str(text)
     }
 }

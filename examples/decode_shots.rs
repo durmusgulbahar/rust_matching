@@ -39,7 +39,7 @@ fn run(
     shots: &[&[u8]],
     correlated: bool,
     latency: bool,
-) -> Result<Decoded, String> {
+) -> Result<Decoded, rust_matching::Error> {
     let mut events = Vec::new();
     let mut predictions = Vec::with_capacity(shots.len());
     let mut times = Vec::with_capacity(if latency { shots.len() } else { 0 });
@@ -58,7 +58,7 @@ fn run(
     Ok((predictions, times))
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         return Err(
@@ -104,7 +104,7 @@ fn main() -> Result<(), String> {
             run(&mut m, &shots, correlated, latency && r == 0)?
         } else {
             let part = shots.len().div_ceil(threads).max(1);
-            let results: Vec<Result<Decoded, String>> = std::thread::scope(|s| {
+            let results: Vec<Result<Decoded, rust_matching::Error>> = std::thread::scope(|s| {
                 let handles: Vec<_> = shots
                     .chunks(part)
                     .map(|chunk| {

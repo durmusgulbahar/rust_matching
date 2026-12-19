@@ -3,7 +3,7 @@
 //! runs on its own thread with a time limit, panics caught.
 
 use rust_matching::{
-    Dem, DemInstruction, MAX_EDGE_WEIGHT, MAX_NODE_INDEX, Matching, MergeStrategy,
+    Dem, DemInstruction, Error, MAX_EDGE_WEIGHT, MAX_NODE_INDEX, Matching, MergeStrategy,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
@@ -12,8 +12,8 @@ use std::time::Duration;
 /// Runs `f` with a time limit; its error message, or a test failure.
 fn error_of<T: std::fmt::Debug>(
     name: &str,
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> String {
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Error {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let r = catch_unwind(AssertUnwindSafe(f)).map(|r| r.map(|v| format!("{v:?}")));
@@ -27,12 +27,12 @@ fn error_of<T: std::fmt::Debug>(
     }
 }
 
-fn expect(name: &str, message: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
-    let e = error_of(name, f);
+fn expect(name: &str, message: &str, f: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+    let e = error_of(name, f).to_string();
     assert!(e.contains(message), "{name}: error {e:?} lacks {message:?}");
 }
 
-fn edge(u: usize, v: usize, w: f64, p: Option<f64>) -> Result<(), String> {
+fn edge(u: usize, v: usize, w: f64, p: Option<f64>) -> Result<(), Error> {
     Matching::new().add_edge(u, v, &[0], w, p, MergeStrategy::Disallow)
 }
 
@@ -200,7 +200,7 @@ fn bad_detector_error_models_are_refused() {
         );
     }
     let load = |text: &'static str| {
-        move || -> Result<(), String> {
+        move || -> Result<(), Error> {
             let dem: Dem = text.parse()?;
             Matching::from_dem(&dem).map(|_| ())
         }
@@ -323,7 +323,7 @@ fn an_event_far_from_the_boundary_decodes() {
 
 /// Runs `f` with a time limit, panics caught; its value.
 fn error_of_or_value<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -334,4 +334,89 @@ fn error_of_or_value<T: Send + 'static>(
         Ok(Err(_)) => panic!("panicked"),
         Ok(Ok(r)) => r.unwrap(),
     }
+}
+
+#[test]
+fn errors_say_what_kind_they_are() {
+    use Error::*;
+    let kind = |e: Error| match e {
+        Parse { .. } => "parse",
+        InvalidModel(_) => "model",
+        InvalidSyndrome(_) => "syndrome",
+        NoPerfectMatching => "no matching",
+        Unsupported(_) => "unsupported",
+        _ => "other",
+    };
+    let parse = |t: &str| t.parse::<Dem>().map(|_| ());
+    assert_eq!(
+        parse("error(0.1) D0\nbogus D1"),
+        Err(Parse {
+            line: 2,
+            message: "unknown instruction 'bogus'".into()
+        })
+    );
+    let unclosed = parse("error(0.1) D0\nrepeat 3 {\n  error(0.1) D0\n");
+    assert!(
+        matches!(unclosed, Err(Parse { line: 2, .. })),
+        "{unclosed:?}"
+    );
+    assert_eq!(
+        parse("repeat 2 {\n}\n}").unwrap_err().to_string(),
+        "line 3: '}' without an open repeat block"
+    );
+    type Case = Box<dyn Fn() -> Result<(), Error>>;
+    let cases: Vec<(&str, Case)> = vec![
+        ("model", Box::new(|| edge(0, 1, f64::NAN, None))),
+        ("model", Box::new(|| edge(0, 1, 1.0, Some(2.0)))),
+        (
+            "model",
+            Box::new(|| {
+                Matching::from_dem(&"error(0.1) D0\nshift_detectors 9223372036854775807\nshift_detectors 9223372036854775807\nshift_detectors 9\nerror(0.1) D0".parse()?).map(|_| ())
+            }),
+        ),
+        (
+            "syndrome",
+            Box::new(|| path(3, 1.0).decode(&[7]).map(|_| ())),
+        ),
+        (
+            "syndrome",
+            Box::new(|| path(3, 1.0).decode(&[1, 1]).map(|_| ())),
+        ),
+        (
+            "no matching",
+            Box::new(|| {
+                let mut m = Matching::new();
+                m.add_edge(0, 1, &[], 1.0, None, MergeStrategy::Disallow)?;
+                m.decode(&[0]).map(|_| ())
+            }),
+        ),
+        (
+            "unsupported",
+            Box::new(|| {
+                Matching::from_dem(&"error(0.1) D0 D1".parse()?)?
+                    .decode_correlated(&[0, 1])
+                    .map(|_| ())
+            }),
+        ),
+        (
+            "unsupported",
+            Box::new(|| {
+                Matching::from_dem_with_correlations(&"error(0.6) D0 D1".parse()?).map(|_| ())
+            }),
+        ),
+    ];
+    for (k, (want, f)) in cases.into_iter().enumerate() {
+        let e = f().expect_err(&format!("case {k}"));
+        assert_eq!(kind(e.clone()), want, "case {k}: {e}");
+    }
+    // The error type works with `?` in functions returning `Box<dyn Error>`.
+    fn boxed() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err(Error::NoPerfectMatching)?
+    }
+    assert!(
+        boxed()
+            .unwrap_err()
+            .to_string()
+            .starts_with("No perfect matching")
+    );
 }

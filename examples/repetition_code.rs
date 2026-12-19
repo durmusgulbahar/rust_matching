@@ -14,7 +14,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_matching::{Matching, MergeStrategy};
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = |i: usize, default: &str| std::env::args().nth(i).unwrap_or(default.into());
     let d: usize = arg(1, "11").parse().map_err(|_| "bad d")?;
     let p: f64 = arg(2, "0.1").parse().map_err(|_| "bad p")?;

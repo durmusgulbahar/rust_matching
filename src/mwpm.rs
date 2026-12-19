@@ -4,10 +4,8 @@
 //! (`process_timeline_until_completion`, `shatter_blossom_and_extract_matches`).
 
 use super::flooder::{AltEdge, CEdge, MwpmEvent, NONE, RegionEdge, Solver};
+use crate::Error;
 use std::mem;
-
-pub(crate) const NO_PERFECT_MATCHING: &str = "No perfect matching could be found. This likely means that the \
-     syndrome has odd parity in the support of a connected component without a boundary.";
 
 /// Observables flipped and total integer weight of (part of) a matching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -481,23 +479,25 @@ impl Solver {
 
     /// Decodes one shot: observables flipped by the minimum-weight matching, and its
     /// integer weight. `events` must be distinct node indices.
-    pub fn decode(&mut self, events: &[usize]) -> Result<MatchingResult, String> {
+    pub fn decode(&mut self, events: &[usize]) -> Result<MatchingResult, Error> {
         let n = self.nodes.len();
         for (k, &d) in events.iter().enumerate() {
             if d >= n {
                 for &e in &events[..k] {
                     self.seen[e] = false;
                 }
-                return Err(format!(
+                return Err(Error::InvalidSyndrome(format!(
                     "The detection event with index {d} does not correspond to a node in the graph, \
                      which only has {n} nodes."
-                ));
+                )));
             }
             if self.seen[d] {
                 for &e in &events[..k] {
                     self.seen[e] = false;
                 }
-                return Err(format!("Detection event {d} is given more than once."));
+                return Err(Error::InvalidSyndrome(format!(
+                    "Detection event {d} is given more than once."
+                )));
             }
             self.seen[d] = true;
         }
@@ -545,7 +545,7 @@ impl Solver {
         }
         if self.live_alts() != 0 {
             self.reset();
-            return Err(NO_PERFECT_MATCHING.to_string());
+            return Err(Error::NoPerfectMatching);
         }
 
         let mut res = MatchingResult::default();

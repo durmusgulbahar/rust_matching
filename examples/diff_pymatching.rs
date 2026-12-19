@@ -39,7 +39,7 @@ fn edges(e: Vec<(usize, Option<usize>)>) -> Value {
 }
 
 /// Builds the decoder; on failure the error message.
-fn build(case: &Value) -> Result<(Matching, Vec<String>), String> {
+fn build(case: &Value) -> Result<(Matching, Vec<String>), rust_matching::Error> {
     let mut op_errors = Vec::new();
     let m = match case["kind"].as_str().unwrap() {
         "dem" => {
@@ -63,7 +63,7 @@ fn build(case: &Value) -> Result<(Matching, Vec<String>), String> {
                 } else {
                     m.add_edge(u, op["v"].as_u64().unwrap() as usize, &obs, w, p, s)
                 };
-                op_errors.push(r.err().unwrap_or_default());
+                op_errors.push(r.err().map(|e| e.to_string()).unwrap_or_default());
             }
             let boundary = usizes(&case["boundary"]);
             if !boundary.is_empty() {
@@ -79,7 +79,7 @@ fn build(case: &Value) -> Result<(Matching, Vec<String>), String> {
 fn run(case: &Value) -> Value {
     let (mut m, op_errors) = match build(case) {
         Ok(x) => x,
-        Err(e) => return json!({ "build_error": e }),
+        Err(e) => return json!({ "build_error": e.to_string() }),
     };
     let correlated = m.has_correlations();
     let shots: Vec<Value> = case["shots"]
@@ -90,9 +90,11 @@ fn run(case: &Value) -> Value {
             let events = usizes(s);
             let mut out = match m.decode_with_weight(&events) {
                 Ok((obs, w)) => json!({ "obs": obs, "weight": w }),
-                Err(e) => return json!({ "error": e }),
+                Err(e) => return json!({ "error": e.to_string() }),
             };
-            out["edges"] = m.decode_to_edges(&events).map_or_else(|e| json!(e), edges);
+            out["edges"] = m
+                .decode_to_edges(&events)
+                .map_or_else(|e| json!(e.to_string()), edges);
             if correlated {
                 let (obs, w) = m.decode_correlated_with_weight(&events).unwrap();
                 out["cobs"] = json!(obs);

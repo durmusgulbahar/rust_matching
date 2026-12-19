@@ -29,11 +29,13 @@
 #![warn(missing_docs)]
 
 pub mod dem;
+mod error;
 mod flooder;
 mod mwpm;
 mod search;
 
 pub use dem::{Dem, DemInstruction};
+pub use error::Error;
 
 use dem::{OBSERVABLE_BIT, SEPARATOR};
 use flooder::{NONE, Solver};
@@ -105,6 +107,26 @@ fn valid_probability(p: f64) -> bool {
     (0.0..=1.0).contains(&p)
 }
 
+fn edge_data(e: &UserEdge) -> EdgeData<'_> {
+    EdgeData {
+        weight: e.weight,
+        probability: valid_probability(e.probability).then_some(e.probability),
+        observables: &e.observables,
+    }
+}
+
+/// An edge as stored in a [`Matching`], given by [`Matching::edge`] and [`Matching::edges`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeData<'a> {
+    /// The weight, after any merges.
+    pub weight: f64,
+    /// The error probability, `None` if not given (or merged with an edge without one).
+    pub probability: Option<f64>,
+    /// The observables the edge flips.
+    pub observables: &'a [usize],
+}
+
 /// A matching graph and its decoder.
 ///
 /// Cloning is cheap in memory: clones share the graph (copied only when a clone changes
@@ -132,6 +154,18 @@ struct Graph {
     loaded_without_correlations: bool,
 }
 
+impl std::fmt::Debug for Matching {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Matching")
+            .field("num_nodes", &self.num_nodes())
+            .field("num_detectors", &self.num_detectors())
+            .field("num_observables", &self.num_observables())
+            .field("num_edges", &self.num_edges())
+            .field("has_correlations", &self.has_correlations())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Matching {
     /// An empty graph, to fill with [`add_edge`](Self::add_edge) and
     /// [`add_boundary_edge`](Self::add_boundary_edge).
@@ -144,7 +178,7 @@ impl Matching {
     /// weight `ln((1-p)/p)`; parallel edges are merged as independent errors. Errors with
     /// more than two detectors in a part are ignored, as PyMatching does
     /// ([`Matching::ignored_hyperedges`] counts them): decompose them first.
-    pub fn from_dem(dem: &Dem) -> Result<Matching, String> {
+    pub fn from_dem(dem: &Dem) -> Result<Matching, Error> {
         Matching::load_dem(dem, false)
     }
 
@@ -157,17 +191,17 @@ impl Matching {
     /// weight `ln((1-q)/q)`, `q` the probability that they flip given that it did (at most
     /// 0.5). Errors with probability above 0.5, undecomposed hyperedges and parts without
     /// detectors are refused, as PyMatching does.
-    pub fn from_dem_with_correlations(dem: &Dem) -> Result<Matching, String> {
+    pub fn from_dem_with_correlations(dem: &Dem) -> Result<Matching, Error> {
         Matching::load_dem(dem, true)
     }
 
-    fn load_dem(dem: &Dem, correlations: bool) -> Result<Matching, String> {
+    fn load_dem(dem: &Dem, correlations: bool) -> Result<Matching, Error> {
         let size = expanded_len(dem);
         if size > MAX_LOAD_STEPS as u128 {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "The detector error model takes {size} steps to load, `repeat` blocks \
                  expanded: more than the {MAX_LOAD_STEPS} supported."
-            ));
+            )));
         }
         let mut loader = DemLoader {
             graph: Graph::default(),
@@ -208,12 +242,12 @@ impl Matching {
         weight: f64,
         probability: Option<f64>,
         merge: MergeStrategy,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         if v > MAX_NODE_INDEX {
             // `v` would otherwise read as the boundary.
-            return Err(format!(
+            return Err(Error::model(format!(
                 "Edge ({u}, {v}) has a node past the largest supported index {MAX_NODE_INDEX}."
-            ));
+            )));
         }
         self.solver = None;
         Arc::make_mut(&mut self.graph).add(u, v, observables, weight, probability, merge)
@@ -227,7 +261,7 @@ impl Matching {
         weight: f64,
         probability: Option<f64>,
         merge: MergeStrategy,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         self.solver = None;
         Arc::make_mut(&mut self.graph).add(u, BOUNDARY, observables, weight, probability, merge)
     }
@@ -259,13 +293,19 @@ impl Matching {
     pub fn num_edges(&self) -> usize {
         self.graph.edges.len()
     }
-    /// The edge `(u, v)`, or `(u, boundary)` if `v` is `None`: its weight, error
-    /// probability (`None` if not given) and observables.
-    pub fn edge(&self, u: usize, v: Option<usize>) -> Option<(f64, Option<f64>, &[usize])> {
+    /// The edge `(u, v)`, or `(u, boundary)` if `v` is `None`.
+    pub fn edge(&self, u: usize, v: Option<usize>) -> Option<EdgeData<'_>> {
         let key = v.map_or((u, BOUNDARY), |v| (u.min(v), u.max(v)));
-        let e = &self.graph.edges[*self.graph.index.get(&key)?];
-        let p = valid_probability(e.probability).then_some(e.probability);
-        Some((e.weight, p, &e.observables))
+        Some(edge_data(&self.graph.edges[*self.graph.index.get(&key)?]))
+    }
+
+    /// Every edge as `(u, v, data)`, `v` `None` for the boundary, in the order they were
+    /// first added. In an ordinary edge `u < v`.
+    pub fn edges(&self) -> impl Iterator<Item = (usize, Option<usize>, EdgeData<'_>)> {
+        self.graph.edges.iter().map(|e| match e.v {
+            BOUNDARY => (e.u, None, edge_data(e)),
+            v => (e.u.min(v), Some(e.u.max(v)), edge_data(e)),
+        })
     }
 
     /// Error parts with more than two detectors left out by [`Matching::from_dem`].
@@ -278,7 +318,7 @@ impl Matching {
     }
 
     /// PyMatching's `get_edge_weight_normalising_constant`.
-    fn normalising_constant(&self) -> Result<f64, String> {
+    fn normalising_constant(&self) -> Result<f64, Error> {
         let mut max_abs: f64 = 0.0;
         let mut all_integral = true;
         for e in &self.graph.edges {
@@ -289,23 +329,23 @@ impl Matching {
                 all_integral &= w.round() == w;
                 let Some(&k) = self.graph.index.get(&(i, j)) else {
                     let j = if j == BOUNDARY { -1 } else { j as i64 };
-                    return Err(format!(
+                    return Err(Error::model(format!(
                         "Edge rewrite rule refers to non-existent edge ({i}, {j})"
-                    ));
+                    )));
                 };
                 if self.graph.edges[k].weight * w < 0.0 {
-                    return Err(
+                    return Err(Error::Unsupported(
                         "Edge weight rewrite rules that change the sign of an edge weight \
                          are not currently supported."
                             .to_string(),
-                    );
+                    ));
                 }
             }
         }
         if max_abs > MAX_EDGE_WEIGHT {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "maximum absolute edge weight of {MAX_EDGE_WEIGHT} exceeded."
-            ));
+            )));
         }
         if all_integral {
             return Ok(1.0);
@@ -313,36 +353,36 @@ impl Matching {
         let nc = MAX_EDGE_WEIGHT / max_abs;
         if !nc.is_finite() {
             // Every weight is below about 1e-301: scaling them to integers overflows.
-            return Err(format!(
+            return Err(Error::model(format!(
                 "The largest absolute edge weight, {max_abs:e}, is too small to scale to \
                  integer weights."
-            ));
+            )));
         }
         Ok(nc)
     }
 
     /// Builds the decoder (PyMatching's `to_matching_graph` + `Mwpm`).
-    fn build(&self) -> Result<Solver, String> {
+    fn build(&self) -> Result<Solver, Error> {
         if self.graph.num_observables > 64 {
-            return Err(format!(
+            return Err(Error::Unsupported(format!(
                 "{} observables: more than 64 is not supported yet",
                 self.graph.num_observables
-            ));
+            )));
         }
         let n = self.graph.num_nodes;
         if n > MAX_NODE_INDEX + 1 {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "Node {} is past the largest supported index {MAX_NODE_INDEX}.",
                 n - 1
-            ));
+            )));
         }
         // Adjacency slots are indexed by u32: two per edge.
         if self.graph.edges.len() > (u32::MAX / 2) as usize {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "{} edges: more than {} are not supported.",
                 self.graph.edges.len(),
                 u32::MAX / 2
-            ));
+            )));
         }
         let nc = self.normalising_constant()?;
         let mut adjacency: Vec<Vec<(u32, u32, u64)>> = vec![Vec::new(); n];
@@ -422,7 +462,7 @@ impl Matching {
         s: &mut Solver,
         boundary_edges: &[Option<(i32, &UserEdge)>],
         nc: f64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         if self.graph.edges.iter().all(|e| e.implied.is_empty()) {
             return Ok(());
         }
@@ -432,7 +472,7 @@ impl Matching {
         };
         let node = |v: usize| if v == BOUNDARY { NONE } else { v as u32 };
         let mut rules: Vec<Vec<ImpliedWeight>> = vec![Vec::new(); s.adj_node.len()];
-        let mut add_rules = |s: &Solver, at: u32, e: &UserEdge| -> Result<(), String> {
+        let mut add_rules = |s: &Solver, at: u32, e: &UserEdge| -> Result<(), Error> {
             for &(i, j, w) in &e.implied {
                 let a = slot(s, i, node(j));
                 let b = if j == BOUNDARY {
@@ -441,9 +481,9 @@ impl Matching {
                     slot(s, j, i as u32)
                 };
                 let (Some(a), Some(b)) = (a, b) else {
-                    return Err(format!(
+                    return Err(Error::model(format!(
                         "Edge rewrite rule refers to edge ({i}, {j}), which is not in the matching graph"
-                    ));
+                    )));
                 };
                 let weight = ((w * nc).round() as i32 * 2).unsigned_abs();
                 rules[at as usize].push(ImpliedWeight { a, b, weight });
@@ -481,11 +521,11 @@ impl Matching {
     }
 
     /// Builds the decoder now rather than at the first decode (useful before cloning).
-    pub fn prepare(&mut self) -> Result<(), String> {
+    pub fn prepare(&mut self) -> Result<(), Error> {
         self.solver().map(|_| ())
     }
 
-    fn solver(&mut self) -> Result<&mut Solver, String> {
+    fn solver(&mut self) -> Result<&mut Solver, Error> {
         if self.solver.is_none() {
             self.solver = Some(self.build()?);
         }
@@ -495,14 +535,14 @@ impl Matching {
     /// Decodes one shot given the indices of the detectors that fired (distinct, any
     /// order): the observables flipped by a minimum-weight correction (bit `k` = observable
     /// `k`) and its weight.
-    pub fn decode_with_weight(&mut self, detection_events: &[usize]) -> Result<(u64, f64), String> {
+    pub fn decode_with_weight(&mut self, detection_events: &[usize]) -> Result<(u64, f64), Error> {
         let s = self.solver()?;
         let res = s.decode(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
     }
 
     /// Decodes one shot: the predicted observable flips, bit `k` = observable `k`.
-    pub fn decode(&mut self, detection_events: &[usize]) -> Result<u64, String> {
+    pub fn decode(&mut self, detection_events: &[usize]) -> Result<u64, Error> {
         Ok(self.decode_with_weight(detection_events)?.0)
     }
 
@@ -519,14 +559,14 @@ impl Matching {
     pub fn decode_correlated_with_weight(
         &mut self,
         detection_events: &[usize],
-    ) -> Result<(u64, f64), String> {
+    ) -> Result<(u64, f64), Error> {
         let s = self.solver()?;
         let res = s.decode_correlated(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
     }
 
     /// [`Matching::decode_correlated_with_weight`] without the weight.
-    pub fn decode_correlated(&mut self, detection_events: &[usize]) -> Result<u64, String> {
+    pub fn decode_correlated(&mut self, detection_events: &[usize]) -> Result<u64, Error> {
         Ok(self.decode_correlated_with_weight(detection_events)?.0)
     }
 
@@ -535,7 +575,7 @@ impl Matching {
     pub fn decode_to_edges(
         &mut self,
         detection_events: &[usize],
-    ) -> Result<Vec<(usize, Option<usize>)>, String> {
+    ) -> Result<Vec<(usize, Option<usize>)>, Error> {
         let edges = self
             .solver()?
             .decode_to_edges(&ascending(detection_events))?;
@@ -546,7 +586,7 @@ impl Matching {
     pub fn decode_to_edges_correlated(
         &mut self,
         detection_events: &[usize],
-    ) -> Result<Vec<(usize, Option<usize>)>, String> {
+    ) -> Result<Vec<(usize, Option<usize>)>, Error> {
         let edges = self
             .solver()?
             .decode_to_edges_correlated(&ascending(detection_events))?;
@@ -562,15 +602,15 @@ impl Graph {
         targets: &[u64],
         shift: u64,
         joint: &mut JointProbabilities,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         const UNDETECTABLE: &str = "Encountered a decomposed error instruction with an \
              undetectable component (0 detectors). This is not supported.";
         if p > 0.5 {
-            return Err(
+            return Err(Error::Unsupported(
                 "Errors with probability greater than 0.5 are not supported with \
                  correlations enabled"
                     .to_string(),
-            );
+            ));
         }
         if p == 0.0 {
             return Ok(());
@@ -584,7 +624,7 @@ impl Graph {
             if t == SEPARATOR {
                 has_separator = true;
                 if count == 0 {
-                    return Err(UNDETECTABLE.to_string());
+                    return Err(Error::Unsupported(UNDETECTABLE.to_string()));
                 }
                 parts.push((BOUNDARY, BOUNDARY, Vec::new()));
                 count = 0;
@@ -601,18 +641,20 @@ impl Graph {
                         part.0 = d;
                     }
                     _ => {
-                        return Err("Encountered an undecomposed error instruction with 3 or mode \
+                        return Err(Error::Unsupported(
+                            "Encountered an undecomposed error instruction with 3 or mode \
                              detectors. This is not supported when using `enable_correlations=True`. \
                              Did you forget to set `decompose_errors=True` when converting the stim \
                              circuit to a detector error model?"
-                            .to_string());
+                                .to_string(),
+                        ));
                     }
                 }
             }
         }
         if count == 0 {
             if has_separator {
-                return Err(UNDETECTABLE.to_string());
+                return Err(Error::Unsupported(UNDETECTABLE.to_string()));
             }
             return Ok(()); // undetectable error
         }
@@ -666,7 +708,7 @@ impl Graph {
         }
     }
 
-    fn add_dem_error(&mut self, p: f64, dets: &[usize], obs: &[usize]) -> Result<(), String> {
+    fn add_dem_error(&mut self, p: f64, dets: &[usize], obs: &[usize]) -> Result<(), Error> {
         let w = ((1.0 - p) / p).ln();
         match dets.len() {
             1 => self.add(
@@ -701,7 +743,7 @@ impl Graph {
         weight: f64,
         probability: Option<f64>,
         merge: MergeStrategy,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let name = || {
             if v == BOUNDARY {
                 format!("({u}, boundary)")
@@ -710,27 +752,27 @@ impl Graph {
             }
         };
         if u > MAX_NODE_INDEX || (v != BOUNDARY && v > MAX_NODE_INDEX) {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "Edge {} has a node past the largest supported index {MAX_NODE_INDEX}.",
                 name()
-            ));
+            )));
         }
         if weight.is_nan() {
-            return Err(format!("Edge {} has weight NaN.", name()));
+            return Err(Error::model(format!("Edge {} has weight NaN.", name())));
         }
         if probability.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "Edge {} has error probability {}, not between 0 and 1.",
                 name(),
                 probability.unwrap()
-            ));
+            )));
         }
         if weight.abs() > MAX_EDGE_WEIGHT {
-            return Err(format!(
+            return Err(Error::model(format!(
                 "Weight {weight} of edge {} exceeds maximum edge weight {MAX_EDGE_WEIGHT} \
                  and has not been added to the matching graph.",
                 name()
-            ));
+            )));
         }
         let p = probability.unwrap_or(-1.0);
         let top = if v == BOUNDARY { u } else { u.max(v) };
@@ -755,11 +797,11 @@ impl Graph {
         };
         let e = &mut self.edges[i];
         match merge {
-            MergeStrategy::Disallow => Err(format!(
+            MergeStrategy::Disallow => Err(Error::model(format!(
                 "Edge ({}, {}) already exists in the graph. Parallel edges not permitted with the \
                  provided `disallow` `merge_strategy`. Please provide a different `merge_strategy`.",
                 e.u, e.v
-            )),
+            ))),
             MergeStrategy::KeepOriginal => Ok(()),
             MergeStrategy::SmallestWeight if weight >= e.weight => Ok(()),
             MergeStrategy::SmallestWeight | MergeStrategy::Replace => {
@@ -819,16 +861,16 @@ struct DemLoader {
 
 impl DemLoader {
     /// The node of detector target `t`, after the current shift.
-    fn detector(&mut self, t: u64) -> Result<usize, String> {
+    fn detector(&mut self, t: u64) -> Result<usize, Error> {
         let d = t
             .checked_add(self.shift)
             .filter(|&d| d <= MAX_NODE_INDEX as u64)
             .ok_or_else(|| {
-                format!(
+                Error::model(format!(
                     "Detector D{t} (shifted by {}) is past the largest supported index \
                      {MAX_NODE_INDEX}.",
                     self.shift
-                )
+                ))
             })?;
         self.num_detectors = self.num_detectors.max(d + 1);
         Ok(d as usize)
@@ -840,7 +882,7 @@ impl DemLoader {
         k as usize
     }
 
-    fn walk(&mut self, dem: &Dem) -> Result<(), String> {
+    fn walk(&mut self, dem: &Dem) -> Result<(), Error> {
         for inst in &dem.instructions {
             match inst {
                 DemInstruction::Error {
@@ -856,7 +898,7 @@ impl DemLoader {
                 }
                 DemInstruction::ShiftDetectors { shift, .. } => {
                     self.shift = self.shift.checked_add(*shift).ok_or_else(|| {
-                        "The detector shift overflows a 64-bit integer.".to_string()
+                        Error::model("The detector shift overflows a 64-bit integer.")
                     })?;
                 }
                 DemInstruction::Repeat { count, body, .. } => {
@@ -869,9 +911,11 @@ impl DemLoader {
         Ok(())
     }
 
-    fn error(&mut self, p: f64, targets: &[u64]) -> Result<(), String> {
+    fn error(&mut self, p: f64, targets: &[u64]) -> Result<(), Error> {
         if !(0.0..=1.0).contains(&p) {
-            return Err(format!("Error probability {p} is not between 0 and 1."));
+            return Err(Error::model(format!(
+                "Error probability {p} is not between 0 and 1."
+            )));
         }
         if self.correlations {
             // Checks every detector and counts the observables; the graph applies the
@@ -937,12 +981,28 @@ mod tests {
     use super::*;
     use crate::DemInstruction::{Error, ShiftDetectors};
 
+    fn data(weight: f64, probability: Option<f64>, observables: &[usize]) -> EdgeData<'_> {
+        EdgeData {
+            weight,
+            probability,
+            observables,
+        }
+    }
+
     fn err(p: f64, targets: &[u64]) -> DemInstruction {
         Error {
             probability: p,
             targets: targets.to_vec(),
             tag: String::new(),
         }
+    }
+
+    #[test]
+    fn types_can_cross_threads() {
+        fn check<T: Send + Sync + 'static>() {}
+        check::<Matching>();
+        check::<Dem>();
+        check::<crate::Error>();
     }
 
     #[test]
@@ -973,13 +1033,15 @@ mod tests {
             .unwrap();
         m.add_edge(1, 2, &[], 3.0, None, MergeStrategy::Disallow)
             .unwrap();
-        assert!(m.decode(&[0]).unwrap_err().contains("No perfect matching"));
-        assert!(m.decode(&[5]).unwrap_err().contains("does not correspond"));
-        assert!(m.decode(&[1, 1]).unwrap_err().contains("more than once"));
+        assert_eq!(m.decode(&[0]), Err(crate::Error::NoPerfectMatching));
+        let syndrome = |e| matches!(e, Err(crate::Error::InvalidSyndrome(m)) if m.contains("does not correspond") || m.contains("more than once"));
+        assert!(syndrome(m.decode(&[5])));
+        assert!(syndrome(m.decode(&[1, 1])));
         assert_eq!(m.decode_with_weight(&[0, 2]).unwrap(), (1, 5.0));
         assert!(
             m.add_edge(1, 0, &[], 1.0, None, MergeStrategy::Disallow)
                 .unwrap_err()
+                .to_string()
                 .contains("already exists")
         );
         assert!(
@@ -1010,10 +1072,12 @@ mod tests {
         assert_eq!(m.ignored_hyperedges(), 1);
         assert_eq!(m.num_edges(), 4); // (0,1), (1,B), (2,B), (1,3)
         let w = |p: f64| ((1.0 - p) / p).ln();
-        assert_eq!(m.edge(0, Some(1)), Some((w(0.1), Some(0.1), &[][..])));
-        assert_eq!(m.edge(1, None), Some((w(0.1), Some(0.1), &[1][..])));
-        assert_eq!(m.edge(2, None), Some((w(0.2), Some(0.2), &[][..])));
-        assert_eq!(m.edge(3, Some(1)), Some((w(0.2), Some(0.2), &[][..])));
+        assert_eq!(m.edge(0, Some(1)), Some(data(w(0.1), Some(0.1), &[])));
+        assert_eq!(m.edge(1, None), Some(data(w(0.1), Some(0.1), &[1])));
+        assert_eq!(m.edge(2, None), Some(data(w(0.2), Some(0.2), &[])));
+        assert_eq!(m.edge(3, Some(1)), Some(data(w(0.2), Some(0.2), &[])));
+        let all: Vec<_> = m.edges().map(|(u, v, _)| (u, v)).collect();
+        assert_eq!(all, [(0, Some(1)), (1, None), (2, None), (1, Some(3))]);
         assert_eq!(m.edge(0, None), None);
     }
 
@@ -1071,11 +1135,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             m.edge(1, Some(0)),
-            Some((merge_weights(w(q), w(p)), Some(pq), &[0][..]))
+            Some(data(merge_weights(w(q), w(p)), Some(pq), &[0]))
         );
         m.add_edge(0, 1, &[], 1.0, None, MergeStrategy::Independent)
             .unwrap();
-        assert_eq!(m.edge(0, Some(1)).unwrap().1, None); // unknown once one side is unknown
+        assert_eq!(m.edge(0, Some(1)).unwrap().probability, None); // unknown once one side is unknown
         assert!((merge_weights(2.0, -2.0) + merge_weights(2.0, 2.0)).abs() < 1e-12);
     }
 }
