@@ -56,6 +56,9 @@ pub const MAX_NODE_INDEX: usize = u32::MAX as usize - 1;
 /// loaded for minutes.
 pub const MAX_LOAD_STEPS: u64 = 1 << 30;
 
+/// The most observables [`Matching::decode_batch`] packs into its predictions.
+pub const MAX_PACKED_OBSERVABLES: usize = 1 << 20;
+
 /// The largest absolute edge weight (PyMatching's `MAX_USER_EDGE_WEIGHT`).
 pub const MAX_EDGE_WEIGHT: f64 = ((1u32 << 24) - 1) as f64;
 
@@ -631,6 +634,89 @@ impl Matching {
         detection_events: &[usize],
     ) -> Result<Vec<usize>, Error> {
         self.observables(detection_events, true)
+    }
+
+    /// Decodes shots given bit-packed, as Stim writes them (its `b8` format, and
+    /// `bit_packed=True` arrays): shot after shot, `ceil(num_detectors / 8)` bytes each,
+    /// bit `k % 8` of byte `k / 8` set if detector `k` fired. Bits past `num_detectors` in
+    /// a shot's last byte are ignored. Returns the predictions packed the same way,
+    /// `ceil(num_observables / 8)` bytes a shot (PyMatching's `decode_batch` with
+    /// `bit_packed_shots` and `bit_packed_predictions`). Works for any number of
+    /// observables. Fails, for the whole batch, if any shot does.
+    ///
+    /// ```
+    /// use rust_matching::{Dem, Matching};
+    ///
+    /// let dem: Dem = "error(0.1) D0 L0\nerror(0.1) D0 D1\nerror(0.1) D1".parse().unwrap();
+    /// let mut m = Matching::from_dem(&dem).unwrap();
+    /// // Three shots of two detectors, a byte each: D0; D0 and D1; nothing.
+    /// let predictions = m.decode_batch(&[0b01, 0b11, 0b00], 2).unwrap();
+    /// assert_eq!(predictions, [1, 0, 0]); // a byte each: observable 0 flips in the first
+    /// ```
+    pub fn decode_batch(&mut self, shots: &[u8], num_detectors: usize) -> Result<Vec<u8>, Error> {
+        self.batch(shots, num_detectors, false)
+    }
+
+    /// [`Matching::decode_batch`] with two-pass correlated matching.
+    pub fn decode_batch_correlated(
+        &mut self,
+        shots: &[u8],
+        num_detectors: usize,
+    ) -> Result<Vec<u8>, Error> {
+        self.batch(shots, num_detectors, true)
+    }
+
+    fn batch(
+        &mut self,
+        shots: &[u8],
+        num_detectors: usize,
+        correlated: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let stride = num_detectors.div_ceil(8);
+        if stride == 0 || shots.len() % stride != 0 {
+            return Err(Error::InvalidSyndrome(format!(
+                "{} bytes of shots do not divide into shots of {num_detectors} detectors \
+                 ({stride} bytes each)",
+                shots.len()
+            )));
+        }
+        if self.graph.num_observables > MAX_PACKED_OBSERVABLES {
+            return Err(Error::Unsupported(format!(
+                "observable {} is too large to pack: decode_batch packs at most \
+                 {MAX_PACKED_OBSERVABLES} observables (decode_to_observables has no limit)",
+                self.graph.num_observables - 1
+            )));
+        }
+        let out_stride = self.graph.num_observables.div_ceil(8);
+        let mut out = vec![0u8; shots.len() / stride * out_stride];
+        let mut events = Vec::new();
+        for (j, shot) in shots.chunks_exact(stride).enumerate() {
+            let prediction = &mut out[j * out_stride..(j + 1) * out_stride];
+            events.clear();
+            for (i, &byte) in shot.iter().enumerate() {
+                let mut bits = byte;
+                if i + 1 == stride && num_detectors % 8 != 0 {
+                    bits &= (1u8 << (num_detectors % 8)) - 1;
+                }
+                while bits != 0 {
+                    events.push(i * 8 + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+            }
+            if self.graph.num_observables <= 64 {
+                let mask = if correlated {
+                    self.decode_correlated(&events)?
+                } else {
+                    self.decode(&events)?
+                };
+                prediction.copy_from_slice(&mask.to_le_bytes()[..prediction.len()]);
+            } else {
+                for k in self.observables(&events, correlated)? {
+                    prediction[k / 8] |= 1 << (k % 8);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn observables(&mut self, events: &[usize], correlated: bool) -> Result<Vec<usize>, Error> {

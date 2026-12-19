@@ -180,6 +180,30 @@ fn qec_shots_match_pymatching_exactly() {
             );
             shots += 1;
         }
+        // The same shots bit-packed, decoded as a batch, with junk in the padding bits.
+        let stride = case.num_detectors.div_ceil(8);
+        let mut packed = vec![0u8; case.shots.len() * stride];
+        for (j, (events, ..)) in case.shots.iter().enumerate() {
+            for &d in events {
+                packed[j * stride + d / 8] |= 1 << (d % 8);
+            }
+            if case.num_detectors % 8 != 0 {
+                packed[j * stride + stride - 1] |= 0xff << (case.num_detectors % 8);
+            }
+        }
+        let out = m.decode_batch(&packed, case.num_detectors).unwrap();
+        let out_stride = case.num_observables.div_ceil(8);
+        assert_eq!(out.len(), case.shots.len() * out_stride, "{}", case.name);
+        for (j, (.., predicted, _)) in case.shots.iter().enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes[..out_stride].copy_from_slice(&out[j * out_stride..(j + 1) * out_stride]);
+            assert_eq!(
+                u64::from_le_bytes(bytes),
+                *predicted,
+                "{}: batch shot {j}",
+                case.name
+            );
+        }
     }
     assert_eq!(shots, 8100);
 }

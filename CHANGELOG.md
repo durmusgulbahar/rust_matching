@@ -21,6 +21,9 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
 - `Dem`: Stim's `.dem` text, parsed. `repeat` blocks are walked, not expanded in memory.
 - Predictions and weights identical to PyMatching 2.4 on every shot (Linux x86-64; see
   the README for platforms).
+- `decode_batch` (and its correlated form): shots bit-packed as Stim writes them
+  (`b8`), predictions bit-packed back, as PyMatching's `decode_batch` with
+  `bit_packed_shots` and `bit_packed_predictions`.
 - Any number of observables: `decode_to_observables` (and its correlated form) gives
   the flipped observables as a list. Past 64 the prediction is read off the solution's
   edges, as PyMatching does; `decode` and the other `u64` forms refuse such graphs.

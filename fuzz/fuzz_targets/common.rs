@@ -92,6 +92,19 @@ pub fn decode_all(m: &mut Matching, bytes: &[u8]) {
             assert_eq!(list, &bits);
         }
         assert_eq!(plain.is_ok(), list.is_ok() && m.num_observables() <= 64);
+        // The same shot bit-packed.
+        let width = events.iter().max().map_or(1, |&e| e + 1);
+        let mut packed = vec![0u8; width.div_ceil(8)];
+        events.iter().for_each(|&e| packed[e / 8] ^= 1 << (e % 8));
+        let batch = m.decode_batch(&packed, width);
+        if let (Ok(list), Ok(batch)) = (&list, &batch) {
+            let unpacked: Vec<usize> = (0..batch.len() * 8)
+                .filter(|&k| batch[k / 8] >> (k % 8) & 1 == 1)
+                .collect();
+            if round > 0 {
+                assert_eq!(list, &unpacked); // distinct events only
+            }
+        }
     }
 }
 

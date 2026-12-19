@@ -15,7 +15,7 @@
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use rust_matching::{Matching, MergeStrategy};
+use rust_matching::{Error, Matching, MergeStrategy};
 
 /// An edge as given to the decoder: (u, v or None for the boundary, weight, observables).
 type Edge = (usize, Option<usize>, f64, Vec<usize>);
@@ -424,4 +424,85 @@ fn many_observables_predict_from_the_solution_edges() {
     }
     println!("{shots} shots, {flips} with flips, {ties} ties resolved differently");
     assert!(shots == 8000 && flips > 2000 && ties > 0);
+}
+
+/// `decode_batch` gives what decoding shot by shot gives, packed; with junk in the padding
+/// bits, with any number of observables (some graphs here have observables past 64), and
+/// failing as a whole when one shot fails.
+#[test]
+fn batches_decode_like_single_shots() {
+    let mut rng = StdRng::seed_from_u64(505);
+    let (mut batches, mut shots, mut failed) = (0, 0, 0);
+    for case_no in 0..300 {
+        let mut case = Case::random(&mut rng, case_no % 2 == 0);
+        if case_no % 4 == 0 {
+            for (_, _, _, obs) in &mut case.edges {
+                obs.iter_mut().for_each(|k| *k += 70); // past 64
+            }
+        }
+        let mut m = case.build(&case.identity(), 1.0);
+        let num_detectors = case.n + rng.gen_range(0..10); // the graph may be smaller
+        let stride = num_detectors.div_ceil(8);
+        // Mostly syndromes made by flipping edges, which have a perfect matching.
+        let syndromes: Vec<Vec<usize>> = (0..rng.gen_range(1..30))
+            .map(|_| {
+                if rng.gen_bool(0.98) {
+                    case.flipped_syndrome(&mut rng).0
+                } else {
+                    case.random_syndrome(&mut rng)
+                }
+            })
+            .collect();
+        let mut packed = vec![0u8; syndromes.len() * stride];
+        for (j, events) in syndromes.iter().enumerate() {
+            for &d in events {
+                packed[j * stride + d / 8] |= 1 << (d % 8);
+            }
+            if num_detectors % 8 != 0 {
+                packed[j * stride + stride - 1] |= rng.r#gen::<u8>() << (num_detectors % 8);
+            }
+        }
+        let single: Result<Vec<Vec<usize>>, _> = syndromes
+            .iter()
+            .map(|e| m.decode_to_observables(e))
+            .collect();
+        let out_stride = m.num_observables().div_ceil(8);
+        for batch in [
+            m.decode_batch(&packed, num_detectors),
+            m.decode_batch_correlated(&packed, num_detectors),
+        ] {
+            match (&single, batch) {
+                (Ok(single), Ok(out)) => {
+                    assert_eq!(out.len(), syndromes.len() * out_stride, "case {case_no}");
+                    for (j, want) in single.iter().enumerate() {
+                        let got: Vec<usize> = (0..out_stride * 8)
+                            .filter(|&k| out[j * out_stride + k / 8] >> (k % 8) & 1 == 1)
+                            .collect();
+                        assert_eq!(&got, want, "case {case_no}: shot {j}");
+                    }
+                }
+                (Err(e), Err(b)) => {
+                    assert_eq!(e, &b, "case {case_no}");
+                    failed += 1;
+                }
+                (a, b) => panic!("case {case_no}: shots {a:?}, batch {b:?}"),
+            }
+            batches += 1;
+        }
+        shots += syndromes.len();
+        // A buffer that isn't a whole number of shots, and shots of no detectors.
+        if packed.len() > 1 && stride > 1 {
+            let short = m.decode_batch(&packed[..packed.len() - 1], num_detectors);
+            assert!(
+                matches!(short, Err(Error::InvalidSyndrome(_))),
+                "case {case_no}"
+            );
+        }
+        assert!(matches!(
+            m.decode_batch(&[], 0),
+            Err(Error::InvalidSyndrome(_))
+        ));
+    }
+    println!("{batches} batches, {shots} shots, {failed} failed batches");
+    assert!(batches == 600 && failed > 20 && failed < 300);
 }
