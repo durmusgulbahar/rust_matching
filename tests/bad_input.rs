@@ -221,6 +221,9 @@ fn bad_detector_error_models_are_refused() {
         ("error D0", "one probability"),
         ("error(0.1, 0.2) D0", "one probability"),
         ("error(0.1 D0", "missing ')'"),
+        // L(2^63 - 1) would encode as the separator: D0 ^, silently losing the observable.
+        ("error(0.1) D0 L9223372036854775807", "bad number"),
+        ("error(0.1) D0 L9223372036854775808", "bad number"),
         ("error(abc) D0", "bad argument"),
         ("error(0.1) X0", "bad target"),
         ("error(0.1) D-1", "bad number"),

@@ -172,7 +172,12 @@ impl Dem {
                 } else if let Some(d) = t.strip_prefix('D') {
                     number(d)
                 } else if let Some(l) = t.strip_prefix('L') {
-                    Ok(number(l)? | OBSERVABLE_BIT)
+                    // L(2^63 - 1) would be the separator.
+                    let k = number(l)?;
+                    if k == OBSERVABLE_BIT - 1 {
+                        return Err(err(format!("bad number '{l}'")));
+                    }
+                    Ok(k | OBSERVABLE_BIT)
                 } else {
                     Err(err(format!("bad target '{t}'")))
                 }
