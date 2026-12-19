@@ -25,6 +25,9 @@ Case families:
 - "graph": graphs built edge by edge: integral, float and log-likelihood weights, weights
   near and above the 2^24 - 1 limit, every merge strategy, boundary nodes, observables
   up to 63.
+- "many": random models and graphs as above with 65 to 300 observables, where both
+  decoders read the prediction off the solution's edges (rust_matching's
+  `decode_to_observables`); predictions and edges are compared, not weights.
 
 Shots are half uniformly random syndromes (many have no perfect matching) and half made
 by flipping random edges. A failing case is written to fuzz/failures/ for replay.
@@ -115,9 +118,9 @@ def random_error(rng, n, num_obs, graphlike, at_most_half=False):
     return f"error({random_probability(rng, at_most_half)!r}) " + " ^ ".join(parts)
 
 
-def dem_case(rng):
+def dem_case(rng, many=False):
     n = rng.choice([rng.randint(2, 12), rng.randint(10, 60), rng.randint(50, 200)])
-    num_obs = rng.choice([1, 2, 4, 8, 64])
+    num_obs = rng.choice([65, 100, 300]) if many else rng.choice([1, 2, 4, 8, 64])
     graphlike = rng.random() < 0.5
     correlations = graphlike and rng.random() < 0.7
     # Correlated matching refuses errors above 0.5: keep a few cases that test the refusal.
@@ -132,12 +135,12 @@ def dem_case(rng):
                      + f"\n    shift_detectors {k}\n}}")
     if rng.random() < 0.2:
         lines.insert(rng.randrange(len(lines)), f"shift_detectors {rng.randint(1, 5)}")
-    if num_obs == 64:
-        lines.append(f"error(0.01) D{rng.randrange(n)} L63")
+    if num_obs >= 64:
+        lines.append(f"error(0.01) D{rng.randrange(n)} L{num_obs - 1}")
     # PyMatching reads a model through Stim's text, which prints probabilities with 16
     # significant digits: give rust_matching that same text.
     text = str(stim.DetectorErrorModel("\n".join(lines)))
-    return {"kind": "dem", "name": f"dem n={n} obs={num_obs}", "text": text,
+    return {"kind": "dem", "name": f"{'many' if many else 'dem'} n={n} obs={num_obs}", "text": text,
             "correlations": correlations, "shots": None}
 
 
@@ -153,7 +156,7 @@ def random_weight(rng, mode):
     return math.log((1 - p) / p)
 
 
-def graph_case(rng):
+def graph_case(rng, many=False):
     n = rng.choice([rng.randint(2, 30), rng.randint(20, 300)])
     mode = rng.choice(["integral", "float", "probability", "extreme"])
     ops = []
@@ -165,6 +168,8 @@ def graph_case(rng):
         obs = sorted(rng.sample(range(8), rng.choice([0, 0, 1, 1, 2])))
         if rng.random() < 0.05:
             obs = [rng.randint(8, 63)]
+        if many and rng.random() < 0.3:
+            obs = sorted(rng.sample(range(300), rng.choice([1, 2, 3])))
         p = rng.uniform(0.001, 0.6) if mode == "probability" and rng.random() < 0.8 else -1.0
         ops.append({"kind": "boundary" if boundary else "edge", "u": u, "v": v,
                     "weight": random_weight(rng, mode), "observables": obs, "probability": p,
@@ -172,7 +177,10 @@ def graph_case(rng):
     boundary = []
     if rng.random() < 0.3:
         boundary = sorted(rng.sample(range(n), rng.randint(1, max(1, n // 4))))
-    return {"kind": "graph", "name": f"graph n={n} {mode}", "ops": ops, "boundary": boundary,
+    if many:  # past 64 observables in any case
+        ops.append({"kind": "edge", "u": n, "v": n + 1, "weight": 1.0, "observables": [299],
+                    "probability": -1.0, "strategy": "disallow"})
+    return {"kind": "graph", "name": f"{'many' if many else 'graph'} n={n} {mode}", "ops": ops, "boundary": boundary,
             "shots": None}
 
 
@@ -271,7 +279,13 @@ def compare(case, m, op_errors, theirs):
     if theirs["num_observables"] < m.num_fault_ids:
         diffs.append(f"num_observables {theirs['num_observables']} < {m.num_fault_ids}")
     correlated = case["kind"] == "dem" and case["correlations"]
+    many = m.num_fault_ids > 64
     for events, ours in zip(case["shots"], theirs["shots"]):
+        if many and "error" not in ours:
+            # The prediction comes as a list of observables, with no weight.
+            ours = dict(ours, obs=sum(1 << k for k in ours["obs"]))
+            if "cobs" in ours:
+                ours["cobs"] = sum(1 << k for k in ours["cobs"])
         pm = decode_pymatching(m, events, correlated)
         if "error" in pm or "error" in ours:
             if ("error" in pm) != ("error" in ours):
@@ -281,6 +295,8 @@ def compare(case, m, op_errors, theirs):
             if key in pm and (ours[key] & seen) != pm[key]:
                 diffs.append(f"events {events}: {key} {ours[key]} vs {pm[key]}")
         for key in ["weight", "cweight"]:
+            if many:
+                break
             if key in pm and ours[key] != pm[key]:
                 if FMA_PLATFORM and close_in_ulps(ours[key], pm[key]):
                     fma += 1
@@ -298,11 +314,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", type=int, default=500)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--families", default="qec,dem,graph")
+    ap.add_argument("--families", default="qec,dem,graph,many")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     families = args.families.split(",")
-    makers = {"qec": qec_case, "dem": dem_case, "graph": graph_case}
+    def many_case(rng):
+        return dem_case(rng, many=True) if rng.random() < 0.5 else graph_case(rng, many=True)
+
+    makers = {"qec": qec_case, "dem": dem_case, "graph": graph_case, "many": many_case}
     rust = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     stats = {f: {"cases": 0, "refused": 0, "shots": 0, "no_matching": 0, "fma": 0, "failed": 0}
              for f in families}

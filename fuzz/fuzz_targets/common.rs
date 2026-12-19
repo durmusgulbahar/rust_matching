@@ -80,10 +80,18 @@ pub fn decode_all(m: &mut Matching, bytes: &[u8]) {
             2 => events.retain(|&e| e % 2 == 0),
             _ => {}
         }
-        let _ = m.decode_with_weight(&events);
+        let plain = m.decode_with_weight(&events);
         let _ = m.decode_to_edges(&events);
         let _ = m.decode_correlated_with_weight(&events);
         let _ = m.decode_to_edges_correlated(&events);
+        let list = m.decode_to_observables(&events);
+        let _ = m.decode_to_observables_correlated(&events);
+        // At most 64 observables, the list is the mask's.
+        if let (Ok((mask, _)), Ok(list)) = (&plain, &list) {
+            let bits: Vec<usize> = (0..64).filter(|k| mask >> k & 1 == 1).collect();
+            assert_eq!(list, &bits);
+        }
+        assert_eq!(plain.is_ok(), list.is_ok() && m.num_observables() <= 64);
     }
 }
 

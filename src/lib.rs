@@ -24,8 +24,10 @@
 //! Changes: translated from C++ to Rust; pointers replaced by arena indices; the graph
 //! stored in compressed rows; observables added by edge merges are counted. See NOTICE.
 //!
-//! Not ported yet: more than 64 observables (PyMatching's search-graph path), decoding
-//! to matched pairs.
+//! Any number of observables: [`Matching::decode`] gives the prediction as a 64-bit mask,
+//! [`Matching::decode_to_observables`] as a list, for graphs with more too.
+//!
+//! Not ported yet: decoding to matched pairs.
 #![warn(missing_docs)]
 
 pub mod dem;
@@ -363,12 +365,9 @@ impl Matching {
 
     /// Builds the decoder (PyMatching's `to_matching_graph` + `Mwpm`).
     fn build(&self) -> Result<Solver, Error> {
-        if self.graph.num_observables > 64 {
-            return Err(Error::Unsupported(format!(
-                "{} observables: more than 64 is not supported yet",
-                self.graph.num_observables
-            )));
-        }
+        // Observables are tracked as 64-bit masks while matching; with more, predictions
+        // come from the solution's edges instead (PyMatching's search-graph path).
+        let many = self.graph.num_observables > 64;
         let n = self.graph.num_nodes;
         if n > MAX_NODE_INDEX + 1 {
             return Err(Error::model(format!(
@@ -394,10 +393,19 @@ impl Matching {
                 set.insert(x);
             }
         };
-        let mask = |obs: &[usize]| obs.iter().fold(0u64, |m, &k| m ^ (1u64 << k));
+        let mask = |obs: &[usize]| {
+            if many {
+                0
+            } else {
+                obs.iter().fold(0u64, |m, &k| m ^ (1u64 << k))
+            }
+        };
         let mut boundary_edges: Vec<Option<(i32, &UserEdge)>> = vec![None; n];
+        let mut boundary_index = vec![0u32; if many { n } else { 0 }];
+        let mut slot_edges: Vec<Vec<u32>> = vec![Vec::new(); if many { n } else { 0 }];
+        let mut negative_loop_obs = BTreeSet::new();
         let mut negative_edges = Vec::new();
-        for e in &self.graph.edges {
+        for (i, e) in self.graph.edges.iter().enumerate() {
             let w = (e.weight * nc).round() as i32 * 2;
             let (b1, b2) = (self.is_boundary(e.u), self.is_boundary(e.v));
             let single = match (b1, b2) {
@@ -409,6 +417,9 @@ impl Matching {
             if let Some(u) = single {
                 if boundary_edges[u].is_none_or(|(old, _)| old > w) {
                     boundary_edges[u] = Some((w, e));
+                    if many {
+                        boundary_index[u] = i as u32;
+                    }
                 }
                 continue;
             }
@@ -421,6 +432,11 @@ impl Matching {
                 negative_sum += w as i64;
             }
             if e.u == e.v {
+                if w < 0 {
+                    e.observables
+                        .iter()
+                        .for_each(|&k| toggle(&mut negative_loop_obs, k));
+                }
                 continue;
             }
             if w < 0 {
@@ -429,6 +445,10 @@ impl Matching {
             let obs = mask(&e.observables);
             adjacency[e.u].push((e.v as u32, w.unsigned_abs(), obs));
             adjacency[e.v].push((e.u as u32, w.unsigned_abs(), obs));
+            if many {
+                slot_edges[e.u].push(i as u32);
+                slot_edges[e.v].push(i as u32);
+            }
         }
         for (u, b) in boundary_edges.iter().enumerate() {
             let Some((w, e)) = *b else { continue };
@@ -440,6 +460,9 @@ impl Matching {
                 negative_edges.push((u as u32, NONE));
             }
             adjacency[u].insert(0, (NONE, w.unsigned_abs(), mask(obs)));
+            if many {
+                slot_edges[u].insert(0, boundary_index[u]);
+            }
         }
         let mut s = Solver::new(adjacency);
         s.search.negative_edges = negative_edges;
@@ -450,7 +473,12 @@ impl Matching {
             s.is_boundary_node = (0..n).map(|i| self.graph.boundary.contains(&i)).collect();
         }
         s.negative_events = negative_events.iter().map(|&d| d as u32).collect();
-        s.negative_obs_mask = negative_obs.iter().fold(0, |m, &k| m ^ (1u64 << k));
+        if many {
+            s.slot_edge = slot_edges.concat();
+            s.negative_loop_obs = negative_loop_obs.into_iter().collect();
+        } else {
+            s.negative_obs_mask = negative_obs.iter().fold(0, |m, &k| m ^ (1u64 << k));
+        }
         s.negative_weight_sum = negative_sum;
         Ok(s)
     }
@@ -532,10 +560,24 @@ impl Matching {
         Ok(self.solver.as_mut().unwrap())
     }
 
+    /// Refuses the `u64` predictions when observables don't fit in 64 bits.
+    fn masks_fit(&self) -> Result<(), Error> {
+        if self.graph.num_observables > 64 {
+            return Err(Error::Unsupported(format!(
+                "{} observables do not fit in a 64-bit prediction: use \
+                 decode_to_observables",
+                self.graph.num_observables
+            )));
+        }
+        Ok(())
+    }
+
     /// Decodes one shot given the indices of the detectors that fired (distinct, any
     /// order): the observables flipped by a minimum-weight correction (bit `k` = observable
-    /// `k`) and its weight.
+    /// `k`) and its weight. For at most 64 observables; see
+    /// [`decode_to_observables`](Self::decode_to_observables) for more.
     pub fn decode_with_weight(&mut self, detection_events: &[usize]) -> Result<(u64, f64), Error> {
+        self.masks_fit()?;
         let s = self.solver()?;
         let res = s.decode(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
@@ -560,6 +602,7 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<(u64, f64), Error> {
+        self.masks_fit()?;
         let s = self.solver()?;
         let res = s.decode_correlated(&ascending(detection_events))?;
         Ok((res.obs, res.weight as f64 / s.normalising_constant))
@@ -568,6 +611,63 @@ impl Matching {
     /// [`Matching::decode_correlated_with_weight`] without the weight.
     pub fn decode_correlated(&mut self, detection_events: &[usize]) -> Result<u64, Error> {
         Ok(self.decode_correlated_with_weight(detection_events)?.0)
+    }
+
+    /// Decodes one shot to the indices of the observables predicted to flip, ascending.
+    /// Works for any number of observables. Past 64 the prediction is read off the
+    /// solution's edges, as PyMatching does, which takes longer than
+    /// [`decode`](Self::decode); when equally good solutions exist, the edges between two
+    /// matched nodes may then be another shortest path than the one `decode` follows.
+    pub fn decode_to_observables(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<Vec<usize>, Error> {
+        self.observables(detection_events, false)
+    }
+
+    /// [`Matching::decode_to_observables`] with two-pass correlated matching.
+    pub fn decode_to_observables_correlated(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<Vec<usize>, Error> {
+        self.observables(detection_events, true)
+    }
+
+    fn observables(&mut self, events: &[usize], correlated: bool) -> Result<Vec<usize>, Error> {
+        if self.graph.num_observables <= 64 {
+            let m = if correlated {
+                self.decode_correlated(events)?
+            } else {
+                self.decode(events)?
+            };
+            return Ok((0..64).filter(|k| m >> k & 1 == 1).collect());
+        }
+        self.solver()?;
+        let s = self.solver.as_mut().unwrap();
+        let events = ascending(events);
+        let edges = if correlated {
+            s.decode_to_edges_correlated(&events)?
+        } else {
+            s.decode_to_edges(&events)?
+        };
+        // Every observable of every solution edge; those seen an odd number of times flip.
+        // Sparse, since observable indices may be huge.
+        let mut all = s.negative_loop_obs.clone();
+        for (u, v) in edges {
+            let start = s.adj_start[u as usize] as usize;
+            let slot = if v == NONE {
+                start // a boundary edge comes first in its row
+            } else {
+                start + s.index_of_neighbor(u, v)
+            };
+            all.extend(&self.graph.edges[s.slot_edge[slot] as usize].observables);
+        }
+        all.sort_unstable();
+        Ok(all
+            .chunk_by(|a, b| a == b)
+            .filter(|run| run.len() % 2 == 1)
+            .map(|run| run[0])
+            .collect())
     }
 
     /// The edges of a minimum-weight solution, as `(node, neighbor)` with `None` for the

@@ -90,16 +90,24 @@ fn bad_edges_are_refused() {
 
 #[test]
 fn bad_graphs_fail_to_decode() {
-    expect("65 observables", "more than 64", || {
-        let mut m = Matching::new();
-        m.add_edge(0, 1, &[64], 1.0, None, MergeStrategy::Disallow)?;
-        m.decode(&[0, 1]).map(|_| ())
-    });
-    expect("observable usize::MAX", "more than 64", || {
-        let mut m = Matching::new();
-        m.add_edge(0, 1, &[usize::MAX], 1.0, None, MergeStrategy::Disallow)?;
-        m.decode(&[0, 1]).map(|_| ())
-    });
+    // Past 64 observables only decode_to_observables can give the prediction.
+    for k in [64, usize::MAX] {
+        expect(
+            &format!("observable {k}"),
+            "do not fit in a 64-bit prediction",
+            move || {
+                let mut m = Matching::new();
+                m.add_edge(0, 1, &[k], 1.0, None, MergeStrategy::Disallow)?;
+                m.decode(&[0, 1]).map(|_| ())
+            },
+        );
+        let got = error_of_or_value(move || {
+            let mut m = Matching::new();
+            m.add_edge(0, 1, &[k], 1.0, None, MergeStrategy::Disallow)?;
+            m.decode_to_observables(&[0, 1])
+        });
+        assert_eq!(got, [k], "observable {k}");
+    }
     expect(
         "boundary node past the limit",
         "largest supported index",

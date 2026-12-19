@@ -43,16 +43,19 @@ Status: under development, **not published on crates.io yet**. See the
   - no correction weighs less;
   - relabelling nodes and scaling weights keep the answer;
   - decoding is deterministic (again, on clones, across threads, in any event order) and
-    ignores events on boundary nodes.
+    ignores events on boundary nodes;
+  - past 64 observables, the prediction is the XOR of the solution edges' observables
+    (indices up to 2^40 here), and the masks' prediction when there are no ties.
 - **Bad input** (`tests/bad_input.rs`): every case must return an error that says what
   is wrong, within a time limit, with no panic. Cases: NaN or out-of-range weights and
-  probabilities, node and detector indices past the limit, more than 64 observables,
-  bad syndromes, malformed `.dem` text, shift overflow, and `repeat` blocks too large
+  probabilities, node and detector indices past the limit, a 64-bit prediction asked
+  of more than 64 observables, bad syndromes, malformed `.dem` text, shift overflow, and `repeat` blocks too large
   to expand.
 - **Differential fuzzing against PyMatching** (`fuzz/diff_pymatching.py`): random QEC
-  circuits, detector error models (up to 64 observables, probabilities above 0.5,
-  `repeat` blocks) and graphs (weights at the 2^24 limit, every merge strategy). Every
-  shot is compared for predictions, weights, solution edges and correlated results.
+  circuits, detector error models (probabilities above 0.5, `repeat` blocks), graphs
+  (weights at the 2^24 limit, every merge strategy), and models and graphs with 65 to
+  300 observables. Every shot is compared for predictions, weights, solution edges and
+  correlated results.
   CI runs 1500 new cases on every push.
   - 2026-12-17: 20,000 cases and 659,000 shots on Linux x86-64, with no difference.
   - A sabotage round (5 bugs planted in the decoder) was caught every time.

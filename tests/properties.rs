@@ -340,3 +340,88 @@ fn decoding_is_deterministic() {
     }
     assert!(checked >= 6000);
 }
+
+/// Past 64 observables predictions come from the solution's edges instead of masks, as in
+/// PyMatching. Each observable `k` here becomes two, `k + 100` and `k + 2^40`. The
+/// prediction must be the XOR of the observables of [`Matching::decode_to_edges`]'s edges,
+/// mapped the same way. With non-integral weights, where equally good solutions don't
+/// occur, it must also be the mask prediction. (With ties the shortest path between two
+/// matched nodes may differ from the one the masks followed.) A negative self-loop is
+/// added to some graphs: it is always in the solution but on no path.
+#[test]
+fn many_observables_predict_from_the_solution_edges() {
+    const OFFSETS: [usize; 2] = [100, 1 << 40];
+    let widen = |mask: u64| {
+        let mut v: Vec<usize> = (0..64)
+            .filter(|k| mask >> k & 1 == 1)
+            .flat_map(|k| OFFSETS.map(|o| k + o))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut rng = StdRng::seed_from_u64(404);
+    let (mut shots, mut flips, mut ties) = (0, 0, 0);
+    for case_no in 0..400 {
+        let integral = case_no % 2 == 0;
+        let mut case = Case::random(&mut rng, integral);
+        // A self-loop on a boundary node is dropped, like any edge between boundary nodes.
+        let mut self_loop = false;
+        if case_no % 3 == 0 {
+            let u = rng.gen_range(0..case.n);
+            case.edges.push((u, Some(u), -2.0, vec![3]));
+            self_loop = !case.boundary_nodes.contains(&u);
+        }
+        let mut m = Matching::new();
+        let mut big = Matching::new();
+        for (u, v, w, obs) in &case.edges {
+            let wide: Vec<usize> = obs.iter().flat_map(|&k| OFFSETS.map(|o| k + o)).collect();
+            for (g, o) in [(&mut m, obs), (&mut big, &wide)] {
+                match v {
+                    Some(v) => g.add_edge(*u, *v, o, *w, None, MergeStrategy::Disallow),
+                    None => g.add_boundary_edge(*u, o, *w, None, MergeStrategy::Disallow),
+                }
+                .unwrap();
+            }
+        }
+        if !case.boundary_nodes.is_empty() {
+            m.set_boundary_nodes(&case.boundary_nodes);
+            big.set_boundary_nodes(&case.boundary_nodes);
+        }
+        // Without observables at all the graph stays small.
+        assert_eq!(
+            big.decode(&[]).is_err(),
+            big.num_observables() > 64,
+            "case {case_no}: u64 predictions"
+        );
+        for _ in 0..20 {
+            let events = case.random_syndrome(&mut rng);
+            match (m.decode(&events), big.decode_to_observables(&events)) {
+                (Ok(mask), Ok(got)) => {
+                    let edges = m.decode_to_edges(&events).unwrap();
+                    let from_edges = edges
+                        .iter()
+                        .fold(0u64, |x, &(u, v)| x ^ case.lookup(u, v).1)
+                        ^ if self_loop { 1 << 3 } else { 0 };
+                    assert_eq!(got, widen(from_edges), "case {case_no}: events {events:?}");
+                    if integral {
+                        ties += (from_edges != mask) as usize;
+                    } else {
+                        assert_eq!(from_edges, mask, "case {case_no}: events {events:?}");
+                    }
+                    // At most 64 observables, the list is the mask's.
+                    let small = m.decode_to_observables(&events).unwrap();
+                    assert_eq!(
+                        small,
+                        (0..64).filter(|k| mask >> k & 1 == 1).collect::<Vec<_>>()
+                    );
+                    flips += (mask != 0) as usize;
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!("case {case_no}: masks {a:?}, edges {b:?}"),
+            }
+            shots += 1;
+        }
+    }
+    println!("{shots} shots, {flips} with flips, {ties} ties resolved differently");
+    assert!(shots == 8000 && flips > 2000 && ties > 0);
+}

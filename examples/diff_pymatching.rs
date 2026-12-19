@@ -88,6 +88,20 @@ fn run(case: &Value) -> Value {
         .iter()
         .map(|s| {
             let events = usizes(s);
+            if m.num_observables() > 64 {
+                let mut out = match m.decode_to_observables(&events) {
+                    Ok(obs) => json!({ "obs": obs }),
+                    Err(e) => return json!({ "error": e.to_string() }),
+                };
+                out["edges"] = m
+                    .decode_to_edges(&events)
+                    .map_or_else(|e| json!(e.to_string()), edges);
+                if correlated {
+                    out["cobs"] = json!(m.decode_to_observables_correlated(&events).unwrap());
+                    out["cedges"] = edges(m.decode_to_edges_correlated(&events).unwrap());
+                }
+                return out;
+            }
             let mut out = match m.decode_with_weight(&events) {
                 Ok((obs, w)) => json!({ "obs": obs, "weight": w }),
                 Err(e) => return json!({ "error": e.to_string() }),

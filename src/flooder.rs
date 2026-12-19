@@ -332,6 +332,11 @@ pub(crate) struct Solver {
     pub negative_events: Vec<u32>,
     pub negative_obs_mask: u64,
     pub negative_weight_sum: i64,
+    /// With more than 64 observables (the masks are then unused): the user edge of each
+    /// adjacency slot, and the observables of negative self-loops, which are always in
+    /// the solution but never on a path.
+    pub slot_edge: Vec<u32>,
+    pub negative_loop_obs: Vec<usize>,
     /// Integer weights divided by this give the user's weights.
     pub normalising_constant: f64,
 
@@ -364,6 +369,8 @@ impl Solver {
             negative_events: Vec::new(),
             negative_obs_mask: 0,
             negative_weight_sum: 0,
+            slot_edge: Vec::new(),
+            negative_loop_obs: Vec::new(),
             normalising_constant: 1.0,
             nodes: vec![Node::EMPTY; n],
             regions: Vec::new(),
