@@ -458,7 +458,7 @@ fn batches_decode_like_single_shots() {
             for &d in events {
                 packed[j * stride + d / 8] |= 1 << (d % 8);
             }
-            if num_detectors % 8 != 0 {
+            if !num_detectors.is_multiple_of(8) {
                 packed[j * stride + stride - 1] |= rng.r#gen::<u8>() << (num_detectors % 8);
             }
         }

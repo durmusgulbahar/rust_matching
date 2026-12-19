@@ -673,7 +673,7 @@ impl Matching {
         correlated: bool,
     ) -> Result<Vec<u8>, Error> {
         let stride = num_detectors.div_ceil(8);
-        if stride == 0 || shots.len() % stride != 0 {
+        if stride == 0 || !shots.len().is_multiple_of(stride) {
             return Err(Error::InvalidSyndrome(format!(
                 "{} bytes of shots do not divide into shots of {num_detectors} detectors \
                  ({stride} bytes each)",
@@ -695,7 +695,7 @@ impl Matching {
             events.clear();
             for (i, &byte) in shot.iter().enumerate() {
                 let mut bits = byte;
-                if i + 1 == stride && num_detectors % 8 != 0 {
+                if i + 1 == stride && !num_detectors.is_multiple_of(8) {
                     bits &= (1u8 << (num_detectors % 8)) - 1;
                 }
                 while bits != 0 {

@@ -187,7 +187,7 @@ fn qec_shots_match_pymatching_exactly() {
             for &d in events {
                 packed[j * stride + d / 8] |= 1 << (d % 8);
             }
-            if case.num_detectors % 8 != 0 {
+            if !case.num_detectors.is_multiple_of(8) {
                 packed[j * stride + stride - 1] |= 0xff << (case.num_detectors % 8);
             }
         }
