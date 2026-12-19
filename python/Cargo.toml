@@ -18,3 +18,8 @@ crate-type = ["cdylib"]
 rust_matching = { path = ".." }
 pyo3 = "0.30"
 numpy = "0.30"
+
+# The wheel is built here, so its settings are ours: about 1% faster decoding.
+[profile.release]
+lto = "fat"
+codegen-units = 1

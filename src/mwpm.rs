@@ -386,7 +386,7 @@ impl Solver {
         }
         let (m_region, m_edge, radius) = {
             let r = &self.regions[region as usize];
-            (r.match_region, r.match_edge, r.radius)
+            (r.match_region, r.match_edge, self.radii[region as usize])
         };
         let sub = self.nodes[m_edge.from as usize].region_that_arrived_top;
         self.regions[sub as usize].match_region = m_region;
@@ -414,7 +414,7 @@ impl Solver {
             (
                 r.match_region,
                 r.match_edge,
-                r.radius,
+                self.radii[region as usize],
                 r.blossom_children.is_empty(),
             )
         };
@@ -427,7 +427,7 @@ impl Solver {
                 }
                 let res = MatchingResult {
                     obs: edge.obs,
-                    weight: radius.y() + m_reg.radius.y(),
+                    weight: radius.y() + self.radii[m as usize].y(),
                 };
                 self.free_region(m);
                 self.free_region(region);

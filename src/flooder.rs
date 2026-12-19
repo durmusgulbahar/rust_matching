@@ -266,7 +266,6 @@ pub(crate) struct Region {
     pub blossom_parent: u32,
     pub blossom_parent_top: u32,
     pub alt_tree_node: u32,
-    pub radius: Varying,
     pub tracker: Tracker,
     pub match_region: u32,
     pub match_edge: CEdge,
@@ -342,6 +341,9 @@ pub(crate) struct Solver {
 
     pub nodes: Vec<Node>,
     pub regions: Vec<Region>,
+    /// Each region's radius, kept apart from the rest of the region: the hot loop of
+    /// `find_next_event` reads only this.
+    pub radii: Vec<Varying>,
     pub free_regions: Vec<u32>,
     pub alts: Vec<AltNode>,
     pub free_alts: Vec<u32>,
@@ -374,6 +376,7 @@ impl Solver {
             normalising_constant: 1.0,
             nodes: vec![Node::EMPTY; n],
             regions: Vec::new(),
+            radii: Vec::new(),
             free_regions: Vec::new(),
             alts: Vec::new(),
             free_alts: Vec::new(),
@@ -424,13 +427,13 @@ impl Solver {
                     blossom_parent: NONE,
                     blossom_parent_top: NONE,
                     alt_tree_node: NONE,
-                    radius: Varying(1),
                     tracker: Tracker::default(),
                     match_region: NONE,
                     match_edge: CEdge::EMPTY,
                     blossom_children: Vec::new(),
                     shell_area: Vec::new(),
                 });
+                self.radii.push(Varying(1));
                 (self.regions.len() - 1) as u32
             }
         };
@@ -438,12 +441,12 @@ impl Solver {
         reg.blossom_parent = NONE;
         reg.blossom_parent_top = r;
         reg.alt_tree_node = NONE;
-        reg.radius = Varying(1);
         reg.tracker = Tracker::default();
         reg.match_region = NONE;
         reg.match_edge = CEdge::EMPTY;
         reg.blossom_children.clear();
         reg.shell_area.clear();
+        self.radii[r as usize] = Varying(1);
         r
     }
 
@@ -500,12 +503,16 @@ impl Solver {
 
     fn local_radius(&self, n: u32) -> Varying {
         let node = &self.nodes[n as usize];
-        if node.region_that_arrived_top == NONE {
+        self.radius_of(node.region_that_arrived_top, node.wrapped_radius_cached)
+    }
+
+    /// A node's local radius from its top region and cached wrapped radius.
+    #[inline(always)]
+    fn radius_of(&self, top: u32, wrapped: i64) -> Varying {
+        if top == NONE {
             return Varying(0);
         }
-        self.regions[node.region_that_arrived_top as usize]
-            .radius
-            .plus(node.wrapped_radius_cached)
+        self.radii[top as usize].plus(wrapped)
     }
 
     fn compute_wrapped_radius(&self, n: u32) -> i64 {
@@ -516,7 +523,7 @@ impl Solver {
         let mut total: i64 = 0;
         let mut r = node.region_that_arrived;
         while r != node.region_that_arrived_top {
-            total += self.regions[r as usize].radius.y();
+            total += self.radii[r as usize].y();
             r = self.regions[r as usize].blossom_parent;
         }
         total - node.radius_of_arrival
@@ -556,10 +563,12 @@ impl Solver {
                 .iter()
                 .zip(&self.adj_weight[start..e]);
             for (i, (&nb, &w)) in edges.enumerate() {
-                if self.nodes[nb as usize].region_that_arrived_top == top {
+                let node = &self.nodes[nb as usize];
+                let nb_top = node.region_that_arrived_top;
+                if nb_top == top {
                     continue;
                 }
-                let rad2 = self.local_radius(nb);
+                let rad2 = self.radius_of(nb_top, node.wrapped_radius_cached);
                 if rad2.is_shrinking() {
                     continue;
                 }
@@ -580,7 +589,8 @@ impl Solver {
                 .iter()
                 .zip(&self.adj_weight[start..e]);
             for (i, (&nb, &w)) in edges.enumerate() {
-                let rad2 = self.local_radius(nb);
+                let node = &self.nodes[nb as usize];
+                let rad2 = self.radius_of(node.region_that_arrived_top, node.wrapped_radius_cached);
                 if rad2.is_growing() {
                     let t = w as i64 - rad1.y() - rad2.y();
                     if t < best_time {
@@ -611,7 +621,7 @@ impl Solver {
     fn schedule_tentative_shrink(&mut self, r: u32) {
         let reg = &self.regions[r as usize];
         let t = match reg.shell_area.last() {
-            None => reg.radius.y(),
+            None => self.radii[r as usize].y(),
             Some(&n) => self.local_radius(n).y(),
         };
         let ev = Event {
@@ -639,9 +649,8 @@ impl Solver {
     fn region_arriving_at_empty_node(&mut self, region: u32, empty: u32, from: u32, k: usize) {
         let edge_obs = self.adj_obs[self.range(from).0 + k];
         let f = self.nodes[from as usize];
-        let reg = &self.regions[region as usize];
-        let radius = reg.radius.at(self.queue.cur_time);
-        let top = reg.blossom_parent_top;
+        let radius = self.radii[region as usize].at(self.queue.cur_time);
+        let top = self.regions[region as usize].blossom_parent_top;
         let node = &mut self.nodes[empty as usize];
         node.observables_crossed = f.observables_crossed ^ edge_obs;
         node.reached_from_source = f.reached_from_source;
@@ -797,10 +806,10 @@ impl Solver {
     pub fn create_blossom(&mut self, children: Vec<RegionEdge>) -> u32 {
         let b = self.alloc_region();
         let t = self.queue.cur_time;
-        self.regions[b as usize].radius = Varying::growing_from_zero_at(t);
+        self.radii[b as usize] = Varying::growing_from_zero_at(t);
         for c in &children {
-            let reg = &mut self.regions[c.region as usize];
-            reg.radius = reg.radius.then_frozen(t);
+            let radius = &mut self.radii[c.region as usize];
+            *radius = radius.then_frozen(t);
             self.wrap_into_blossom(c.region, b);
             self.regions[c.region as usize].tracker.set_none();
         }
@@ -810,25 +819,25 @@ impl Solver {
     }
 
     pub fn set_region_growing(&mut self, r: u32) {
-        let reg = &mut self.regions[r as usize];
-        reg.radius = reg.radius.then_growing(self.queue.cur_time);
-        reg.tracker.set_none();
+        let radius = &mut self.radii[r as usize];
+        *radius = radius.then_growing(self.queue.cur_time);
+        self.regions[r as usize].tracker.set_none();
         self.reschedule_area(r);
     }
 
     pub fn set_region_frozen(&mut self, r: u32) {
-        let reg = &mut self.regions[r as usize];
-        let was_shrinking = reg.radius.is_shrinking();
-        reg.radius = reg.radius.then_frozen(self.queue.cur_time);
-        reg.tracker.set_none();
+        let radius = &mut self.radii[r as usize];
+        let was_shrinking = radius.is_shrinking();
+        *radius = radius.then_frozen(self.queue.cur_time);
+        self.regions[r as usize].tracker.set_none();
         if was_shrinking {
             self.reschedule_area(r);
         }
     }
 
     pub fn set_region_shrinking(&mut self, r: u32) {
-        let reg = &mut self.regions[r as usize];
-        reg.radius = reg.radius.then_shrinking(self.queue.cur_time);
+        let radius = &mut self.radii[r as usize];
+        *radius = radius.then_shrinking(self.queue.cur_time);
         self.schedule_tentative_shrink(r);
         let mut buf = mem::take(&mut self.scratch_nodes);
         buf.clear();
