@@ -42,12 +42,28 @@ pub use error::Error;
 use dem::{OBSERVABLE_BIT, SEPARATOR};
 use flooder::{NONE, Solver};
 use search::ImpliedWeight;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// The largest node index. The decoder stores nodes as `u32`, with `u32::MAX` for "no
-/// node". Memory grows with the largest index used, not the number of nodes.
-pub const MAX_NODE_INDEX: usize = u32::MAX as usize - 1;
+/// The largest node index, 2^24 - 1: 50 times a distance-25 memory experiment of 1000
+/// rounds. Memory grows with the largest index used, not the number of nodes, to some
+/// 4 GB here: without a limit, a line of text could ask for a terabyte.
+pub const MAX_NODE_INDEX: usize = (1 << 24) - 1;
+
+/// The most edges of a graph.
+pub const MAX_EDGES: usize = 1 << 25;
+
+/// The most pairs of correlated edges a model may have, counted in both orders. An error
+/// decomposed into n parts has n^2 of them.
+pub const MAX_CORRELATED_PAIRS: usize = 1 << 26;
+
+/// The deepest nesting of `repeat` blocks. Walking a model is recursive.
+pub const MAX_BLOCK_DEPTH: usize = 256;
+
+/// The most bytes of predictions [`Matching::decode_batch`] returns, unless the shots
+/// themselves take more.
+pub const MAX_BATCH_OUTPUT: usize = 1 << 30;
 
 /// The most steps loading a detector error model may take: one per instruction with
 /// `repeat` blocks expanded, plus one per iteration of each block, even an empty one.
@@ -92,6 +108,10 @@ struct UserEdge {
     /// when this one is in the first-pass solution (`node2` may be the boundary).
     implied: Vec<(usize, usize, f64)>,
 }
+
+/// Memory of a node and of an edge in the decoder, roughly.
+const NODE_BYTES: usize = 200;
+const EDGE_BYTES: usize = 64;
 
 /// Probability that both edges flip, by pair of edges (PyMatching's `joint_probabilites`).
 type JointProbabilities = BTreeMap<(usize, usize), BTreeMap<(usize, usize), f64>>;
@@ -201,16 +221,28 @@ impl Matching {
     }
 
     fn load_dem(dem: &Dem, correlations: bool) -> Result<Matching, Error> {
-        let size = expanded_len(dem);
-        if size > MAX_LOAD_STEPS as u128 {
+        let size = Size::of(dem, 0)?;
+        if size.steps > MAX_LOAD_STEPS as u128 {
             return Err(Error::model(format!(
-                "The detector error model takes {size} steps to load, `repeat` blocks \
-                 expanded: more than the {MAX_LOAD_STEPS} supported."
+                "The detector error model takes {} steps to load, `repeat` blocks \
+                 expanded: more than the {MAX_LOAD_STEPS} supported.",
+                size.steps
             )));
+        }
+        if size.detectors > MAX_NODE_INDEX as u128 + 1 {
+            return Err(Error::model(format!(
+                "Detector D{} (shifts applied) is past the largest supported index \
+                 {MAX_NODE_INDEX}.",
+                size.detectors - 1
+            )));
+        }
+        if correlations && size.pairs > MAX_LOAD_STEPS as u128 {
+            return Err(too_many_pairs());
         }
         let mut loader = DemLoader {
             graph: Graph::default(),
             joint: JointProbabilities::new(),
+            joint_pairs: 0,
             correlations,
             num_detectors: 0,
             num_observables: 0,
@@ -378,12 +410,15 @@ impl Matching {
                 n - 1
             )));
         }
-        // Adjacency slots are indexed by u32: two per edge.
-        if self.graph.edges.len() > (u32::MAX / 2) as usize {
+        // Reserved and freed again, never touched: an error where the many allocations
+        // below would abort the process.
+        if Vec::<u8>::new()
+            .try_reserve_exact(n * NODE_BYTES + self.graph.edges.len() * EDGE_BYTES)
+            .is_err()
+        {
             return Err(Error::model(format!(
-                "{} edges: more than {} are not supported.",
-                self.graph.edges.len(),
-                u32::MAX / 2
+                "Not enough memory for a graph of {n} nodes and {} edges.",
+                self.graph.edges.len()
             )));
         }
         let nc = self.normalising_constant()?;
@@ -688,10 +723,22 @@ impl Matching {
             )));
         }
         let out_stride = self.graph.num_observables.div_ceil(8);
-        let mut out = vec![0u8; shots.len() / stride * out_stride];
+        let mut out = Vec::new();
+        let size = (shots.len() / stride).checked_mul(out_stride);
+        if !size.is_some_and(|n| {
+            n <= MAX_BATCH_OUTPUT.max(shots.len()) && out.try_reserve_exact(n).is_ok()
+        }) {
+            return Err(Error::Unsupported(format!(
+                "the predictions of {} shots, {out_stride} bytes each, take too much memory: \
+                 decode them in smaller batches",
+                shots.len() / stride
+            )));
+        }
         let mut events = Vec::new();
-        for (j, shot) in shots.chunks_exact(stride).enumerate() {
-            let prediction = &mut out[j * out_stride..(j + 1) * out_stride];
+        for shot in shots.chunks_exact(stride) {
+            let start = out.len();
+            out.resize(start + out_stride, 0u8);
+            let prediction = &mut out[start..];
             events.clear();
             for (i, &byte) in shot.iter().enumerate() {
                 let mut bits = byte;
@@ -781,14 +828,14 @@ impl Matching {
 }
 
 impl Graph {
-    /// PyMatching's `iter_dem_instructions_include_correlations` for one error.
+    /// PyMatching's `iter_dem_instructions_include_correlations` for one error. Returns the
+    /// pairs of parts to [`correlate`].
     fn add_correlated_dem_error(
         &mut self,
         p: f64,
         targets: &[u64],
         shift: u64,
-        joint: &mut JointProbabilities,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(usize, usize)>, Error> {
         const UNDETECTABLE: &str = "Encountered a decomposed error instruction with an \
              undetectable component (0 detectors). This is not supported.";
         if p > 0.5 {
@@ -799,7 +846,7 @@ impl Graph {
             ));
         }
         if p == 0.0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // Parts as (node1, node2, observables), node1 <= node2, node2 = BOUNDARY if alone.
         let mut parts: Vec<(usize, usize, Vec<usize>)> = vec![(BOUNDARY, BOUNDARY, Vec::new())];
@@ -842,7 +889,7 @@ impl Graph {
             if has_separator {
                 return Err(Error::Unsupported(UNDETECTABLE.to_string()));
             }
-            return Ok(()); // undetectable error
+            return Ok(Vec::new()); // undetectable error
         }
         for (u, v, obs) in &parts {
             if *v == BOUNDARY {
@@ -851,27 +898,7 @@ impl Graph {
                 self.add_dem_error(p, &[*u, *v], obs)?;
             }
         }
-        if parts.len() > 1 {
-            for k0 in 0..parts.len() {
-                for k1 in k0 + 1..parts.len() {
-                    let e0 = (parts[k0].0, parts[k0].1);
-                    let e1 = (parts[k1].0, parts[k1].1);
-                    let p01 = joint.entry(e0).or_default().entry(e1).or_insert(0.0);
-                    *p01 = bernoulli_xor(*p01, p);
-                    let p10 = joint.entry(e1).or_default().entry(e0).or_insert(0.0);
-                    *p10 = bernoulli_xor(*p10, p);
-                }
-            }
-        }
-        for (u, v, _) in &parts {
-            let q = joint
-                .entry((*u, *v))
-                .or_default()
-                .entry((*u, *v))
-                .or_insert(0.0);
-            *q = bernoulli_xor(*q, p);
-        }
-        Ok(())
+        Ok(parts.into_iter().map(|(u, v, _)| (u, v)).collect())
     }
 
     /// PyMatching's `populate_implied_edge_weights`.
@@ -969,6 +996,11 @@ impl Graph {
             (u.min(v), u.max(v))
         };
         let Some(&i) = self.index.get(&key) else {
+            if self.edges.len() >= MAX_EDGES {
+                return Err(Error::model(format!(
+                    "The graph has more than the {MAX_EDGES} edges supported."
+                )));
+            }
             self.index.insert(key, self.edges.len());
             self.edges.push(UserEdge {
                 u,
@@ -1018,25 +1050,81 @@ impl Graph {
     }
 }
 
-/// Steps taken when walking a model, `repeat` blocks counted in full (saturating): one
-/// per instruction, and one per iteration of a block on top of its body, so that empty
-/// or nested blocks still cost their iterations.
-fn expanded_len(dem: &Dem) -> u128 {
-    dem.instructions
-        .iter()
-        .map(|i| match i {
-            DemInstruction::Repeat { count, body, .. } => (*count as u128)
-                .saturating_mul(expanded_len(body).saturating_add(1))
-                .saturating_add(1),
-            _ => 1,
-        })
-        .fold(0, u128::saturating_add)
+/// What loading a model takes, found without expanding its `repeat` blocks (saturating).
+#[derive(Default)]
+struct Size {
+    /// One per instruction, and one per iteration of a block on top of its body, so that
+    /// empty or nested blocks still cost their iterations.
+    steps: u128,
+    /// Pairs of parts of one error, repeated ones too.
+    pairs: u128,
+    /// One past the largest detector, shifts applied.
+    detectors: u128,
+    shift: u128,
+}
+
+impl Size {
+    /// Fails on blocks nested too deep, which a `Dem` built in code can have. `depth` is
+    /// the number of blocks around `dem`.
+    fn of(dem: &Dem, depth: usize) -> Result<Size, Error> {
+        if depth > MAX_BLOCK_DEPTH {
+            return Err(Error::model(too_deep()));
+        }
+        let mut s = Size::default();
+        for inst in &dem.instructions {
+            s.steps = s.steps.saturating_add(1);
+            match inst {
+                DemInstruction::Error { targets, .. } => {
+                    let parts = 1 + targets.iter().filter(|&&t| t == SEPARATOR).count() as u128;
+                    s.pairs = s.pairs.saturating_add(parts * parts);
+                    // Observables and separators have the top bit set.
+                    for &t in targets.iter().filter(|&&t| t & OBSERVABLE_BIT == 0) {
+                        s.see(t as u128 + 1);
+                    }
+                }
+                DemInstruction::Detector { target, .. } => s.see(*target as u128 + 1),
+                DemInstruction::LogicalObservable { .. } => {}
+                DemInstruction::ShiftDetectors { shift, .. } => {
+                    s.shift = s.shift.saturating_add(*shift as u128);
+                }
+                DemInstruction::Repeat { count, body, .. } => {
+                    let (n, b) = (*count as u128, Size::of(body, depth + 1)?);
+                    let times = |x: u128| n.saturating_mul(x);
+                    s.steps = s.steps.saturating_add(times(b.steps.saturating_add(1)));
+                    s.pairs = s.pairs.saturating_add(times(b.pairs));
+                    if n > 0 && b.detectors > 0 {
+                        s.see((n - 1).saturating_mul(b.shift).saturating_add(b.detectors));
+                    }
+                    s.shift = s.shift.saturating_add(times(b.shift));
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    /// Counts a detector, given as one past its index, after the current shift.
+    fn see(&mut self, detectors: u128) {
+        self.detectors = self.detectors.max(self.shift.saturating_add(detectors));
+    }
+}
+
+fn too_many_pairs() -> Error {
+    Error::model(format!(
+        "The model has too many correlated edges: more than {MAX_CORRELATED_PAIRS} pairs, \
+         or {MAX_LOAD_STEPS} counting repeated ones."
+    ))
+}
+
+fn too_deep() -> String {
+    format!("`repeat` blocks are nested more than {MAX_BLOCK_DEPTH} deep.")
 }
 
 /// Builds a graph from a detector error model, instruction by instruction.
 struct DemLoader {
     graph: Graph,
     joint: JointProbabilities,
+    /// Entries of `joint`.
+    joint_pairs: usize,
     correlations: bool,
     num_detectors: u64,
     num_observables: u64,
@@ -1046,20 +1134,12 @@ struct DemLoader {
 }
 
 impl DemLoader {
-    /// The node of detector target `t`, after the current shift.
-    fn detector(&mut self, t: u64) -> Result<usize, Error> {
-        let d = t
-            .checked_add(self.shift)
-            .filter(|&d| d <= MAX_NODE_INDEX as u64)
-            .ok_or_else(|| {
-                Error::model(format!(
-                    "Detector D{t} (shifted by {}) is past the largest supported index \
-                     {MAX_NODE_INDEX}.",
-                    self.shift
-                ))
-            })?;
+    /// The node of detector target `t`, after the current shift: `load_dem` has checked
+    /// that it is at most [`MAX_NODE_INDEX`].
+    fn detector(&mut self, t: u64) -> usize {
+        let d = t + self.shift;
         self.num_detectors = self.num_detectors.max(d + 1);
-        Ok(d as usize)
+        d as usize
     }
 
     fn observable(&mut self, t: u64) -> usize {
@@ -1077,7 +1157,7 @@ impl DemLoader {
                     ..
                 } => self.error(*p, targets)?,
                 DemInstruction::Detector { target, .. } => {
-                    self.detector(*target)?;
+                    self.detector(*target);
                 }
                 DemInstruction::LogicalObservable { target, .. } => {
                     self.observable(*target);
@@ -1097,6 +1177,37 @@ impl DemLoader {
         Ok(())
     }
 
+    /// Records that an error of probability `p` flips all of `parts` together.
+    fn correlate(&mut self, p: f64, parts: &[(usize, usize)]) -> Result<(), Error> {
+        let mut add = |a, b| {
+            let q = match self.joint.entry(a).or_default().entry(b) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    self.joint_pairs += 1;
+                    e.insert(0.0)
+                }
+            };
+            *q = bernoulli_xor(*q, p);
+            self.joint_pairs <= MAX_CORRELATED_PAIRS
+        };
+        let mut fits = true;
+        for (k, &a) in parts.iter().enumerate() {
+            for &b in &parts[k + 1..] {
+                fits = fits && add(a, b) && add(b, a);
+                if !fits {
+                    break;
+                }
+            }
+        }
+        for &a in parts {
+            fits = fits && add(a, a);
+        }
+        if !fits {
+            return Err(too_many_pairs());
+        }
+        Ok(())
+    }
+
     fn error(&mut self, p: f64, targets: &[u64]) -> Result<(), Error> {
         if !(0.0..=1.0).contains(&p) {
             return Err(Error::model(format!(
@@ -1104,19 +1215,20 @@ impl DemLoader {
             )));
         }
         if self.correlations {
-            // Checks every detector and counts the observables; the graph applies the
+            // Counts the detectors and observables; the graph applies the
             // shift itself.
             for &t in targets {
                 if t == SEPARATOR {
                 } else if t & OBSERVABLE_BIT != 0 {
                     self.observable(t);
                 } else {
-                    self.detector(t)?;
+                    self.detector(t);
                 }
             }
-            return self
+            let parts = self
                 .graph
-                .add_correlated_dem_error(p, targets, self.shift, &mut self.joint);
+                .add_correlated_dem_error(p, targets, self.shift)?;
+            return self.correlate(p, &parts);
         }
         for &t in targets {
             if t == SEPARATOR {
@@ -1129,7 +1241,7 @@ impl DemLoader {
                 let k = self.observable(t);
                 self.obs.push(k);
             } else {
-                let d = self.detector(t)?;
+                let d = self.detector(t);
                 self.dets.push(d);
             }
         }

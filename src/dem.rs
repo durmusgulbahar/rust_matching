@@ -241,6 +241,9 @@ impl Dem {
                     let [count, "{"] = tokens[..] else {
                         return Err(err("expected 'repeat N {'".into()));
                     };
+                    if stack.len() > crate::MAX_BLOCK_DEPTH {
+                        return Err(err(crate::too_deep()));
+                    }
                     stack.push((Dem::default(), number(count)?, tag, line));
                     continue;
                 }

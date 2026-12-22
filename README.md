@@ -79,8 +79,13 @@ Status: under development, **not published on crates.io yet**. See the
   `pymatching` installed.
 
 ### Limits
-- **Node indices** must be at most `MAX_NODE_INDEX` (2^32 − 2). Memory grows with the
-  largest index used.
+- **Node indices** must be at most `MAX_NODE_INDEX` (2^24 − 1). Memory grows with the
+  largest index used, to some 4 GB there.
+- **Edges:** at most `MAX_EDGES` (2^25), and with correlations at most
+  `MAX_CORRELATED_PAIRS` (2^26) pairs of correlated edges.
+- **Nesting:** `repeat` blocks at most `MAX_BLOCK_DEPTH` (256) deep.
+- **Batches:** `decode_batch` returns at most `MAX_BATCH_OUTPUT` (2^30) bytes, or as many
+  as the shots take. Split larger batches.
 - **Models** may take at most `MAX_LOAD_STEPS` (2^30) steps to load: one per
   instruction with `repeat` blocks expanded, plus one per iteration of each block. That is about 100 times a distance-25 memory
   experiment of 1000 rounds. `repeat` blocks are walked, not expanded in memory.

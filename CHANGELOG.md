@@ -46,6 +46,9 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   - node indices past `MAX_NODE_INDEX`;
   - weights too small to scale to integers;
   - models taking more than `MAX_LOAD_STEPS` steps to load;
+  - graphs past `MAX_EDGES` edges or `MAX_CORRELATED_PAIRS` correlated pairs, `repeat`
+    blocks nested past `MAX_BLOCK_DEPTH`, and batches whose predictions take more than
+    `MAX_BATCH_OUTPUT` bytes: a few bytes of input could exhaust the memory or the stack;
   - `L9223372036854775807` (2^63 - 1), which encodes as the separator `^`.
 
 ### Not ported yet

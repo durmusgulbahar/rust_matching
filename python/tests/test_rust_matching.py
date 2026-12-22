@@ -194,3 +194,23 @@ def test_sinter_collect_runs():
                            max_errors=100)
     assert sorted(s.json_metadata["d"] for s in stats) == [3, 5]
     assert all(s.shots >= 2000 and s.decoder == "rust_matching" for s in stats)
+
+
+def test_nonzero_entries_are_events_in_every_dtype():
+    m = rust_matching.Matching.from_detector_error_model("error(0.1) D0 L0\nerror(0.1) D1 L1")
+    for value, dtype in [(256, np.int64), (512, np.uint16), (-256, np.int32), (0.5, float),
+                         (True, bool), (1, np.uint8)]:
+        row = np.array([value, 0], dtype=dtype)
+        assert m.decode(row).tolist() == [1, 0], (value, dtype)
+        assert m.decode_batch(np.array([row, row[::-1]])).tolist() == [[1, 0], [0, 1]]
+        assert m.decode_to_edges_array(row).tolist() == [[0, -1]]
+
+
+def test_batches_too_large_to_return_are_refused():
+    m = rust_matching.Matching.from_detector_error_model("error(0.1) D0 L1048575")
+    for packed_in in [False, True]:
+        for packed_out in [False, True]:
+            shots = np.zeros((1 << 14, 1), dtype=np.uint8)
+            with pytest.raises(ValueError, match="smaller batches"):
+                m.decode_batch(shots, bit_packed_shots=packed_in,
+                               bit_packed_predictions=packed_out)

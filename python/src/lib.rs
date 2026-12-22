@@ -8,7 +8,7 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rust_matching::{Dem, MAX_PACKED_OBSERVABLES, MergeStrategy};
+use rust_matching::{Dem, MAX_BATCH_OUTPUT, MAX_PACKED_OBSERVABLES, MergeStrategy};
 
 fn err(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -42,14 +42,16 @@ fn fault_ids(ids: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<usize>> {
     }
 }
 
-/// A 1D or 2D array of bool or integers as uint8.
+/// A 1D or 2D array of bool or integers as uint8, 1 where it is not zero (a cast would
+/// turn 256 into 0).
 fn as_u8<'py>(x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let np = x.py().import("numpy")?;
     let arr = np.call_method1("asarray", (x,))?;
     if arr.getattr("dtype")?.str()? == "uint8" {
         Ok(arr)
     } else {
-        arr.call_method1("astype", (np.getattr("uint8")?,))
+        arr.call_method1("__ne__", (0,))?
+            .call_method1("astype", (np.getattr("uint8")?,))
     }
 }
 
@@ -280,6 +282,20 @@ impl Matching {
         let view = rows.as_array();
         let (num_shots, cols) = view.dim();
         let packed_width = width.div_ceil(8);
+        let out_width = if bit_packed_predictions {
+            packed_width
+        } else {
+            width
+        };
+        if num_shots
+            .checked_mul(out_width)
+            .is_none_or(|n| n > MAX_BATCH_OUTPUT.max(view.len()))
+        {
+            return Err(err(format!(
+                "the predictions of {num_shots} shots, {out_width} bytes each, take too much \
+                 memory: decode them in smaller batches"
+            )));
+        }
         let mut weights = Vec::new();
         let packed: Vec<u8> = if bit_packed_shots && !return_weights {
             // Bits past the graph's nodes in a shot's last byte are padding.

@@ -238,6 +238,11 @@ fn bad_detector_error_models_are_refused() {
         (
             "shift_detectors 9223372036854775807\nshift_detectors 9223372036854775807\n\
              shift_detectors 9\nerror(0.1) D0",
+            "largest supported index",
+        ),
+        (
+            "shift_detectors 9223372036854775807\nshift_detectors 9223372036854775807\n\
+             shift_detectors 9",
             "overflows",
         ),
         ("repeat 1000000000000 {\nerror(0.1) D0\n}", "steps to load"),
