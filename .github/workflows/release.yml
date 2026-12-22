@@ -64,19 +64,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "stable"
+      # Written outside python/: maturin packs what it finds there, its own unfinished
+      # output included, and the package comes out broken.
       # On failure the end of the output becomes an annotation, readable without a login.
       - working-directory: python
         run: |
           pip install maturin==1.17.0
-          maturin sdist --out dist > sdist.log 2>&1 && cat sdist.log || {
-            cat sdist.log
-            echo "::error::$(tail -n 15 sdist.log | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
+          log="$RUNNER_TEMP/sdist.log"
+          maturin sdist --out "$RUNNER_TEMP/sdist" > "$log" 2>&1 && cat "$log" || {
+            cat "$log"
+            echo "::error::$(tail -n 15 "$log" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
             exit 1
           }
+      # maturin reports success for a broken package too: install it in a clean environment.
+      - run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install "$RUNNER_TEMP"/sdist/*.tar.gz pytest stim==1.16.0 sinter==1.16.0 pymatching==2.4.0
+          "$RUNNER_TEMP/clean/bin/python" -m pytest -q python/tests
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-sdist
-          path: python/dist
+          path: ${{ runner.temp }}/sdist
           if-no-files-found: error
 
   # Each wheel on its own platform, on the oldest and the newest Python, against PyMatching.
