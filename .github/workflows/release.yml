@@ -58,11 +58,21 @@ jobs:
       - run: cmp LICENSE python/LICENSE && cmp NOTICE python/NOTICE
       - if: github.ref_type == 'tag'
         run: python3 python/release_version.py "$GITHUB_REF_NAME"
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          working-directory: python
-          command: sdist
-          args: --out dist
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "stable"
+      # On failure the end of the output becomes an annotation, readable without a login.
+      - working-directory: python
+        run: |
+          pip install maturin==1.17.0
+          maturin sdist --out dist > sdist.log 2>&1 && cat sdist.log || {
+            cat sdist.log
+            echo "::error::$(tail -n 15 sdist.log | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
+            exit 1
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-sdist
