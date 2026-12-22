@@ -1,18 +1,44 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.8,<2"]
 build-backend = "maturin"
 
 [project]
 name = "rust_matching"
 description = "Minimum-weight perfect matching for QEC: PyMatching's sparse blossom in Rust, the same predictions, a PyMatching-compatible API and a sinter decoder"
-requires-python = ">=3.9"
+readme = "README.md"
+requires-python = ">=3.10"
 dependencies = ["numpy"]
 license = "Apache-2.0"
+# Copies of the files in the repository's root: a package can only hold files below this
+# folder. The release workflow checks that they are the same.
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Durmus Gulbahar" }]
+keywords = ["quantum error correction", "qec", "decoder", "mwpm", "matching", "sparse blossom", "stim", "sinter"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dynamic = ["version"]
 
 [project.optional-dependencies]
 sinter = ["sinter>=1.12"]
 test = ["pytest", "stim", "sinter>=1.12", "pymatching==2.4.0"]
+
+[project.urls]
+Repository = "https://github.com/durmusgulbahar/rust_matching"
+Changelog = "https://github.com/durmusgulbahar/rust_matching/blob/main/CHANGELOG.md"
+Issues = "https://github.com/durmusgulbahar/rust_matching/issues"
 
 [tool.maturin]
 python-source = "pysrc"

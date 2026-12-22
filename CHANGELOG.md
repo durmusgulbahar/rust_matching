@@ -32,7 +32,7 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   weight too. Past 64 the prediction is read off the solution's
   edges, as PyMatching does; `decode` and the other `u64` forms refuse such graphs.
 
-### Python (not on PyPI yet)
+### Python (`pip install rust-matching`, Python 3.10 or later)
 - `python/`: a PyMatching-compatible `Matching` (`from_detector_error_model`,
   `from_check_matrix` with repetitions and a faults matrix, both also through `Matching(...)`,
   `add_edge`, `decode`, `decode_batch` with bit-packed shots and predictions,

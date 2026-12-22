@@ -1,0 +1,17 @@
+rust_matching
+Copyright 2026 Durmus Gulbahar
+
+This product includes software derived from PyMatching
+(https://github.com/oscarhiggott/PyMatching), Copyright 2022 PyMatching Contributors,
+licensed under the Apache License, Version 2.0.
+
+Changes made to the PyMatching source: the sparse blossom decoder (graph flooder,
+alternating trees and blossoms, match extraction), its graph building (edge merge
+strategies, weight discretization, detector error model loading), correlated matching
+and decoding to edges were translated from C++ to Rust. Pointers were replaced by arena
+indices, the graph is stored in compressed rows, and observables added by edge merges
+are counted.
+
+The detector error model text format (.dem) follows Stim
+(https://github.com/quantumlib/Stim), Copyright Google LLC, licensed under the Apache
+License, Version 2.0. No Stim source code is included.

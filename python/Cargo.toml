@@ -16,7 +16,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rust_matching = { path = ".." }
-pyo3 = "0.30"
+# abi3: one wheel per platform serves every Python from 3.10 on.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
 numpy = "0.30"
 
 # The wheel is built here, so its settings are ours: about 1% faster decoding.

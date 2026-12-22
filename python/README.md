@@ -1,8 +1,19 @@
 # rust_matching for Python
 
-Python bindings of [rust_matching](../README.md): PyMatching 2's sparse blossom decoder in
-Rust, with the same predictions and a PyMatching-compatible `Matching` class. Code written
-for PyMatching ports by changing the import.
+Minimum-weight perfect matching (MWPM) decoder for quantum error correction: PyMatching 2's
+sparse blossom in Rust ([rust_matching](https://github.com/durmusgulbahar/rust_matching)), with the
+same predictions and a PyMatching-compatible `Matching` class.
+
+```bash
+pip install rust-matching
+```
+
+Wheels for Linux, macOS and Windows, Python 3.10 or later; no Rust needed. Code written for
+PyMatching ports by changing the import:
+
+```python
+from rust_matching import Matching  # was: from pymatching import Matching
+```
 
 ```python
 import stim
@@ -36,7 +47,14 @@ m.decode_to_matched_dets_array([1, 1])    # array([[0, 1]]): the two events are 
 ```
 
 Not there yet: NetworkX and rustworkx graphs, `draw`, `add_noise`, and queries of single
-edges (`edges()` lists them all). See the [changelog](../CHANGELOG.md).
+edges (`edges()` lists them all). See the [changelog](https://github.com/durmusgulbahar/rust_matching/blob/main/CHANGELOG.md).
+
+## Speed
+
+Decoding time against PyMatching 2.4 (Linux x86-64, one thread, 84 configurations of surface
+and repetition codes): 0.83 times on average, from 0.40 on large codes to 1.16, that is
+slower, on some distance-5 codes. Predictions were identical in all of them.
+[Method and results](https://github.com/durmusgulbahar/rust_matching#performance).
 
 ## sinter
 
@@ -55,7 +73,7 @@ stats = sinter.collect(
 
 ## Building
 
-Not on PyPI yet. With [maturin](https://www.maturin.rs/):
+From the repository, with Rust installed and [maturin](https://www.maturin.rs/):
 
 ```bash
 cd python
