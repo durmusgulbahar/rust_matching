@@ -314,6 +314,26 @@ impl Matching {
         self.solver = None;
     }
 
+    /// Makes the graph have at least `n` nodes, the ones not used by any edge included.
+    pub fn ensure_num_nodes(&mut self, n: usize) -> Result<(), Error> {
+        if n > MAX_NODE_INDEX + 1 {
+            return Err(Error::model(format!(
+                "{n} nodes: the largest supported index is {MAX_NODE_INDEX}."
+            )));
+        }
+        let g = Arc::make_mut(&mut self.graph);
+        g.num_nodes = g.num_nodes.max(n);
+        self.solver = None;
+        Ok(())
+    }
+
+    /// Makes the graph have at least `n` observables, the ones not on any edge included.
+    pub fn ensure_num_observables(&mut self, n: usize) {
+        let g = Arc::make_mut(&mut self.graph);
+        g.num_observables = g.num_observables.max(n);
+        self.solver = None;
+    }
+
     /// Nodes: one past the largest node used, boundary nodes included.
     pub fn num_nodes(&self) -> usize {
         self.graph.num_nodes
@@ -660,6 +680,14 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<Vec<usize>, Error> {
+        Ok(self.observables(detection_events, false)?.0)
+    }
+
+    /// [`Matching::decode_to_observables`], and the solution's weight.
+    pub fn decode_to_observables_with_weight(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<(Vec<usize>, f64), Error> {
         self.observables(detection_events, false)
     }
 
@@ -668,6 +696,15 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<Vec<usize>, Error> {
+        Ok(self.observables(detection_events, true)?.0)
+    }
+
+    /// [`Matching::decode_to_observables_correlated`], and the weight of the second
+    /// solution, under the lowered weights.
+    pub fn decode_to_observables_correlated_with_weight(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<(Vec<usize>, f64), Error> {
         self.observables(detection_events, true)
     }
 
@@ -758,7 +795,7 @@ impl Matching {
                 };
                 prediction.copy_from_slice(&mask.to_le_bytes()[..prediction.len()]);
             } else {
-                for k in self.observables(&events, correlated)? {
+                for k in self.observables(&events, correlated)?.0 {
                     prediction[k / 8] |= 1 << (k % 8);
                 }
             }
@@ -766,19 +803,23 @@ impl Matching {
         Ok(out)
     }
 
-    fn observables(&mut self, events: &[usize], correlated: bool) -> Result<Vec<usize>, Error> {
+    fn observables(
+        &mut self,
+        events: &[usize],
+        correlated: bool,
+    ) -> Result<(Vec<usize>, f64), Error> {
         if self.graph.num_observables <= 64 {
-            let m = if correlated {
-                self.decode_correlated(events)?
+            let (m, weight) = if correlated {
+                self.decode_correlated_with_weight(events)?
             } else {
-                self.decode(events)?
+                self.decode_with_weight(events)?
             };
-            return Ok((0..64).filter(|k| m >> k & 1 == 1).collect());
+            return Ok(((0..64).filter(|k| m >> k & 1 == 1).collect(), weight));
         }
         self.solver()?;
         let s = self.solver.as_mut().unwrap();
         let events = ascending(events);
-        let edges = if correlated {
+        let (edges, weight) = if correlated {
             s.decode_to_edges_correlated(&events)?
         } else {
             s.decode_to_edges(&events)?
@@ -796,11 +837,12 @@ impl Matching {
             all.extend(&self.graph.edges[s.slot_edge[slot] as usize].observables);
         }
         all.sort_unstable();
-        Ok(all
+        let flipped = all
             .chunk_by(|a, b| a == b)
             .filter(|run| run.len() % 2 == 1)
             .map(|run| run[0])
-            .collect())
+            .collect();
+        Ok((flipped, weight as f64 / s.normalising_constant))
     }
 
     /// The edges of a minimum-weight solution, as `(node, neighbor)` with `None` for the
@@ -809,10 +851,38 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<Vec<(usize, Option<usize>)>, Error> {
-        let edges = self
+        let (edges, _) = self
             .solver()?
             .decode_to_edges(&ascending(detection_events))?;
         Ok(edges_out(edges))
+    }
+
+    /// The detection events matched to each other, as `(event, event)`, or to the
+    /// boundary, as `(event, None)`, in PyMatching's `decode_to_matched_dets_array` order.
+    /// A pair stands for a shortest path between its ends; for the edges of those paths see
+    /// [`decode_to_edges`](Self::decode_to_edges). Events on boundary nodes are left out.
+    /// Graphs with negative weights are refused, as in PyMatching: there the solution is
+    /// not a pairing of the given events.
+    ///
+    /// ```
+    /// use rust_matching::{Matching, MergeStrategy::Disallow};
+    ///
+    /// let mut m = Matching::new();
+    /// m.add_boundary_edge(0, &[], 1.0, None, Disallow).unwrap();
+    /// for u in 0..6 {
+    ///     m.add_edge(u, u + 1, &[], 1.0, None, Disallow).unwrap();
+    /// }
+    /// let pairs = m.decode_to_matched_pairs(&[1, 4, 6]).unwrap();
+    /// assert_eq!(pairs, [(1, None), (4, Some(6))]);
+    /// ```
+    pub fn decode_to_matched_pairs(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<Vec<(usize, Option<usize>)>, Error> {
+        let pairs = self
+            .solver()?
+            .decode_to_matched_pairs(&ascending(detection_events))?;
+        Ok(edges_out(pairs))
     }
 
     /// [`Matching::decode_to_edges`] with two-pass correlated matching.
@@ -820,7 +890,7 @@ impl Matching {
         &mut self,
         detection_events: &[usize],
     ) -> Result<Vec<(usize, Option<usize>)>, Error> {
-        let edges = self
+        let (edges, _) = self
             .solver()?
             .decode_to_edges_correlated(&ascending(detection_events))?;
         Ok(edges_out(edges))

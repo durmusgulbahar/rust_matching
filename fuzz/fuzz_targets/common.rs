@@ -82,6 +82,7 @@ pub fn decode_all(m: &mut Matching, bytes: &[u8]) {
         }
         let plain = m.decode_with_weight(&events);
         let _ = m.decode_to_edges(&events);
+        let _ = m.decode_to_matched_pairs(&events);
         let _ = m.decode_correlated_with_weight(&events);
         let _ = m.decode_to_edges_correlated(&events);
         let list = m.decode_to_observables(&events);

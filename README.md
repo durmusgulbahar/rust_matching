@@ -6,7 +6,8 @@ algorithm.
 
 - **Bit-identical to PyMatching 2.4:** same predictions and weights on every shot.
   Weights are discretized as PyMatching does, so ties break the same way.
-- **Correlated matching** (PyMatching's `enable_correlations`) and decoding to edges.
+- **Correlated matching** (PyMatching's `enable_correlations`), decoding to edges and to
+  matched pairs of detection events.
 - **Stim's detector error models** (`.dem` text) are read directly.
 - **No dependencies.** A decoder clones cheaply: the graph is shared, so one clone per
   thread scales across cores.

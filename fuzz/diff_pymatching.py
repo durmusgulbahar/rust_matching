@@ -11,6 +11,8 @@ is decoded by both and compared exactly:
 - the solution edges, in PyMatching's order;
   (PyMatching reads a model through Stim's text, with probabilities rounded to 16
   digits; rust_matching is given that same text);
+- the matched pairs of detection events, in PyMatching's order, or the refusal of graphs
+  with negative weights;
 - with correlations, the correlated prediction, weight and edges;
 - failures: a model or an edge one refuses, the other must refuse; a syndrome with no
   perfect matching must fail in both.
@@ -27,7 +29,7 @@ Case families:
   up to 63.
 - "many": random models and graphs as above with 65 to 300 observables, where both
   decoders read the prediction off the solution's edges (rust_matching's
-  `decode_to_observables`); predictions and edges are compared, not weights.
+  `decode_to_observables_with_weight`).
 
 Shots are half uniformly random syndromes (many have no perfect matching) and half made
 by flipping random edges. A failing case is written to fuzz/failures/ for replay.
@@ -243,6 +245,10 @@ def decode_pymatching(m, events, correlated):
     except ValueError as e:
         return {"error": first_line(e)}
     out = {"obs": mask(pred), "weight": float(w), "edges": edges(m.decode_to_edges_array(s))}
+    try:
+        out["pairs"] = edges(m.decode_to_matched_dets_array(s))
+    except ValueError as e:  # negative weights
+        out["pairs"] = first_line(e)
     if correlated:
         pred, w = m.decode(s, return_weight=True, enable_correlations=True)
         out.update(cobs=mask(pred), cweight=float(w),
@@ -282,7 +288,7 @@ def compare(case, m, op_errors, theirs):
     many = m.num_fault_ids > 64
     for events, ours in zip(case["shots"], theirs["shots"]):
         if many and "error" not in ours:
-            # The prediction comes as a list of observables, with no weight.
+            # The prediction comes as a list of observables.
             ours = dict(ours, obs=sum(1 << k for k in ours["obs"]))
             if "cobs" in ours:
                 ours["cobs"] = sum(1 << k for k in ours["cobs"])
@@ -295,14 +301,12 @@ def compare(case, m, op_errors, theirs):
             if key in pm and (ours[key] & seen) != pm[key]:
                 diffs.append(f"events {events}: {key} {ours[key]} vs {pm[key]}")
         for key in ["weight", "cweight"]:
-            if many:
-                break
             if key in pm and ours[key] != pm[key]:
                 if FMA_PLATFORM and close_in_ulps(ours[key], pm[key]):
                     fma += 1
                 else:
                     diffs.append(f"events {events}: {key} {ours[key]!r} vs {pm[key]!r}")
-        for key in ["edges", "cedges"]:
+        for key in ["edges", "cedges", "pairs"]:
             if key in pm and ours[key] != pm[key]:
                 diffs.append(f"events {events}: {key} {ours[key]} vs {pm[key]}")
         if len(diffs) > 5:

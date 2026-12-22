@@ -6,9 +6,11 @@
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use rust_matching::{Dem, MAX_BATCH_OUTPUT, MAX_PACKED_OBSERVABLES, MergeStrategy};
+use rust_matching::{
+    Dem, MAX_BATCH_OUTPUT, MAX_LOAD_STEPS, MAX_NODE_INDEX, MAX_PACKED_OBSERVABLES, MergeStrategy,
+};
 
 fn err(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -80,12 +82,34 @@ impl Matching {
         Ok(n)
     }
 
-    /// One shot: predicted observables as indices, and the weight if asked.
+    /// Detection events of one syndrome, in the shapes PyMatching takes: an entry per
+    /// detector (boundary nodes may follow), or a (checks, repetitions) array.
+    fn syndrome_events(&self, syndrome: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let arr = as_u8(syndrome)?;
+        let (detectors, nodes) = (self.inner.num_detectors(), self.inner.num_nodes());
+        if let Ok(row) = arr.extract::<PyReadonlyArray1<'_, u8>>() {
+            let row = row.as_array();
+            if (detectors..=nodes).contains(&row.len()) {
+                return Ok(events_of(row.iter().copied()));
+            }
+        } else if let Ok(rows) = arr.extract::<PyReadonlyArray2<'_, u8>>() {
+            let rows = rows.as_array();
+            if rows.len() == detectors {
+                // Repetition after repetition.
+                return Ok(events_of(rows.t().iter().copied()));
+            }
+        }
+        Err(err(format!(
+            "The shape {} of the syndrome is not valid for {detectors} detectors.",
+            arr.getattr("shape")?.str()?
+        )))
+    }
+
+    /// One shot: predicted observables as indices, and the weight.
     fn decode_events(
         &mut self,
         events: &[usize],
         correlated: bool,
-        weight: bool,
     ) -> Result<(Vec<usize>, f64), rust_matching::Error> {
         let m = &mut self.inner;
         if m.num_observables() <= 64 {
@@ -96,28 +120,183 @@ impl Matching {
             };
             return Ok(((0..64).filter(|k| mask >> k & 1 == 1).collect(), w));
         }
-        if weight {
-            return Err(rust_matching::Error::Unsupported(
-                "the solution weight is not given for more than 64 observables".into(),
-            ));
-        }
-        let obs = if correlated {
-            m.decode_to_observables_correlated(events)?
+        if correlated {
+            m.decode_to_observables_correlated_with_weight(events)
         } else {
-            m.decode_to_observables(events)?
-        };
-        Ok((obs, f64::NAN))
+            m.decode_to_observables_with_weight(events)
+        }
     }
 }
 
 #[pymethods]
 impl Matching {
-    /// An empty graph, to fill with `add_edge` and `add_boundary_edge`.
+    /// An empty graph, to fill with `add_edge` and `add_boundary_edge`; or, from `graph`, a
+    /// check matrix (see `from_check_matrix`), a `stim.DetectorErrorModel` or a
+    /// `stim.Circuit`.
     #[new]
-    fn new() -> Matching {
-        Matching {
-            inner: rust_matching::Matching::new(),
+    #[pyo3(signature = (graph = None, weights = None, error_probabilities = None,
+        repetitions = None, timelike_weights = None, measurement_error_probabilities = None, *,
+        enable_correlations = false, faults_matrix = None, merge_strategy = "smallest-weight",
+        use_virtual_boundary_node = false))]
+    #[allow(clippy::too_many_arguments)] // PyMatching's signature
+    fn new(
+        py: Python<'_>,
+        graph: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        error_probabilities: Option<&Bound<'_, PyAny>>,
+        repetitions: Option<usize>,
+        timelike_weights: Option<&Bound<'_, PyAny>>,
+        measurement_error_probabilities: Option<&Bound<'_, PyAny>>,
+        enable_correlations: bool,
+        faults_matrix: Option<&Bound<'_, PyAny>>,
+        merge_strategy: &str,
+        use_virtual_boundary_node: bool,
+    ) -> PyResult<Matching> {
+        let Some(graph) = graph else {
+            return Ok(Matching {
+                inner: rust_matching::Matching::new(),
+            });
+        };
+        if graph.hasattr("detector_error_model")? {
+            let kw = pyo3::types::PyDict::new(py);
+            kw.set_item("decompose_errors", true)?;
+            let dem = graph.call_method("detector_error_model", (), Some(&kw))?;
+            return Matching::from_detector_error_model(py, &dem, enable_correlations);
         }
+        if graph.get_type().name()? == "DetectorErrorModel" {
+            return Matching::from_detector_error_model(py, graph, enable_correlations);
+        }
+        if graph.hasattr("nodes")? {
+            return Err(PyTypeError::new_err(
+                "NetworkX and rustworkx graphs are not supported: add their edges with add_edge",
+            ));
+        }
+        Matching::from_check_matrix(
+            graph,
+            weights,
+            error_probabilities,
+            repetitions,
+            timelike_weights,
+            measurement_error_probabilities,
+            faults_matrix,
+            merge_strategy,
+            use_virtual_boundary_node,
+        )
+    }
+
+    /// The graph of a binary check matrix (NumPy array, nested lists or SciPy sparse), as
+    /// PyMatching's `Matching.from_check_matrix`: a node per row and an edge per column,
+    /// which must hold one or two ones. Column j flips the fault ids i with
+    /// `faults_matrix[i, j] == 1`, by default j alone.
+    ///
+    /// `weights` and `error_probabilities` are a number or one per column. With
+    /// `repetitions` > 1 the graph is repeated in time, each check linked to its next
+    /// repetition by an edge with `timelike_weights` and `measurement_error_probabilities`
+    /// (a number, or one per row). A column with a single one is an edge to an extra
+    /// boundary node, or to no node with `use_virtual_boundary_node=True`.
+    #[staticmethod]
+    #[pyo3(signature = (check_matrix, weights = None, error_probabilities = None,
+        repetitions = None, timelike_weights = None, measurement_error_probabilities = None, *,
+        faults_matrix = None, merge_strategy = "smallest-weight",
+        use_virtual_boundary_node = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_check_matrix(
+        check_matrix: &Bound<'_, PyAny>,
+        weights: Option<&Bound<'_, PyAny>>,
+        error_probabilities: Option<&Bound<'_, PyAny>>,
+        repetitions: Option<usize>,
+        timelike_weights: Option<&Bound<'_, PyAny>>,
+        measurement_error_probabilities: Option<&Bound<'_, PyAny>>,
+        faults_matrix: Option<&Bound<'_, PyAny>>,
+        merge_strategy: &str,
+        use_virtual_boundary_node: bool,
+    ) -> PyResult<Matching> {
+        let merge = self::merge_strategy(merge_strategy)?;
+        let (rows, columns) = matrix_columns(check_matrix, "check_matrix")?;
+        let n = columns.len();
+        let (num_faults, faults) = match faults_matrix {
+            Some(f) => matrix_columns(f, "faults_matrix")?,
+            None => (n, (0..n).map(|j| vec![j]).collect()),
+        };
+        if faults.len() != n {
+            return Err(err(format!(
+                "faults_matrix has {} columns but check_matrix has {n}",
+                faults.len()
+            )));
+        }
+        let weights = per_item(weights, 1.0, n, "weights", "column")?;
+        let probabilities = per_item(
+            error_probabilities,
+            -1.0,
+            n,
+            "error_probabilities",
+            "column",
+        )?;
+        let repetitions = repetitions.unwrap_or(1);
+        if repetitions == 0 {
+            return Err(err("repetitions must be at least 1"));
+        }
+        // Without checks there is nothing to repeat.
+        let repetitions = if rows == 0 { 1 } else { repetitions };
+        let detectors = rows
+            .checked_mul(repetitions)
+            .filter(|&d| d <= MAX_NODE_INDEX)
+            .ok_or_else(|| {
+                err(format!(
+                    "{rows} checks repeated {repetitions} times: the largest supported node \
+                     index is {MAX_NODE_INDEX}"
+                ))
+            })?;
+        if (n as u128) * (repetitions as u128) > MAX_LOAD_STEPS as u128 {
+            return Err(err(format!("more than {MAX_LOAD_STEPS} columns to add")));
+        }
+        let known = |p: f64| (p >= 0.0 || p.is_nan()).then_some(p); // -1: not given
+        let mut m = rust_matching::Matching::new();
+        m.ensure_num_nodes(detectors).map_err(err)?;
+        m.ensure_num_observables(num_faults);
+        let mut has_boundary = false;
+        for start in (0..repetitions).map(|r| r * rows) {
+            for (j, column) in columns.iter().enumerate() {
+                let (w, p) = (weights[j], known(probabilities[j]));
+                match column[..] {
+                    [] => Ok(()),
+                    [u] if use_virtual_boundary_node => {
+                        m.add_boundary_edge(start + u, &faults[j], w, p, merge)
+                    }
+                    [u] => {
+                        has_boundary = true;
+                        m.add_edge(start + u, detectors, &faults[j], w, p, merge)
+                    }
+                    [u, v] => m.add_edge(start + u, start + v, &faults[j], w, p, merge),
+                    _ => {
+                        return Err(err(format!(
+                            "`check_matrix` must contain at most two ones per column, but \
+                             column {j} has {} ones.",
+                            column.len()
+                        )));
+                    }
+                }
+                .map_err(err)?;
+            }
+        }
+        if repetitions > 1 {
+            let weights = per_item(timelike_weights, 1.0, rows, "timelike_weights", "row")?;
+            let probabilities = per_item(
+                measurement_error_probabilities,
+                -1.0,
+                rows,
+                "measurement_error_probabilities",
+                "row",
+            )?;
+            for u in 0..detectors - rows {
+                let (w, p) = (weights[u % rows], known(probabilities[u % rows]));
+                m.add_edge(u, u + rows, &[], w, p, merge).map_err(err)?;
+            }
+        }
+        if has_boundary {
+            m.set_boundary_nodes(&[detectors]);
+        }
+        Ok(Matching { inner: m })
     }
 
     /// The graph of a detector error model (a `stim.DetectorErrorModel` or its text), as
@@ -241,13 +420,9 @@ impl Matching {
         enable_correlations: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let width = self.dense_width()?;
-        let arr = as_u8(syndrome)?;
-        let row: PyReadonlyArray1<'_, u8> = arr
-            .extract()
-            .map_err(|_| err("expected a 1D syndrome array"))?;
-        let events = events_of(row.as_array().iter().copied());
+        let events = self.syndrome_events(syndrome)?;
         let (obs, w) = py
-            .detach(|| self.decode_events(&events, enable_correlations, return_weight))
+            .detach(|| self.decode_events(&events, enable_correlations))
             .map_err(err)?;
         let mut bits = vec![0u8; width];
         obs.iter().for_each(|&k| bits[k] = 1);
@@ -329,8 +504,7 @@ impl Matching {
                     } else {
                         events_of(row.iter().copied())
                     };
-                    let (obs, w) =
-                        self.decode_events(&events, enable_correlations, return_weights)?;
+                    let (obs, w) = self.decode_events(&events, enable_correlations)?;
                     for k in obs {
                         out[s * packed_width + k / 8] |= 1 << (k % 8);
                     }
@@ -371,11 +545,7 @@ impl Matching {
         syndrome: &Bound<'py, PyAny>,
         enable_correlations: bool,
     ) -> PyResult<Bound<'py, PyArray2<i64>>> {
-        let arr = as_u8(syndrome)?;
-        let row: PyReadonlyArray1<'_, u8> = arr
-            .extract()
-            .map_err(|_| err("expected a 1D syndrome array"))?;
-        let events = events_of(row.as_array().iter().copied());
+        let events = self.syndrome_events(syndrome)?;
         let edges = py
             .detach(|| {
                 if enable_correlations {
@@ -385,15 +555,39 @@ impl Matching {
                 }
             })
             .map_err(err)?;
-        Ok(Array2::from_shape_fn((edges.len(), 2), |(i, j)| {
-            let (u, v) = edges[i];
-            if j == 0 {
-                u as i64
-            } else {
-                v.map_or(-1, |v| v as i64)
-            }
-        })
-        .into_pyarray(py))
+        Ok(pairs_array(&edges).into_pyarray(py))
+    }
+
+    /// The detection events matched to each other, as a (k, 2) int64 array, -1 for the
+    /// boundary, in PyMatching's order. Not for graphs with negative weights.
+    fn decode_to_matched_dets_array<'py>(
+        &mut self,
+        py: Python<'py>,
+        syndrome: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        let events = self.syndrome_events(syndrome)?;
+        let pairs = py
+            .detach(|| self.inner.decode_to_matched_pairs(&events))
+            .map_err(err)?;
+        Ok(pairs_array(&pairs).into_pyarray(py))
+    }
+
+    /// The same matching as a dict from each detection event to the one it is matched to,
+    /// or to None for the boundary.
+    fn decode_to_matched_dets_dict(
+        &mut self,
+        py: Python<'_>,
+        syndrome: &Bound<'_, PyAny>,
+    ) -> PyResult<std::collections::BTreeMap<usize, Option<usize>>> {
+        let events = self.syndrome_events(syndrome)?;
+        let pairs = py
+            .detach(|| self.inner.decode_to_matched_pairs(&events))
+            .map_err(err)?;
+        Ok(pairs
+            .into_iter()
+            .flat_map(|(u, v)| [Some((u, v)), v.map(|v| (v, Some(u)))])
+            .flatten()
+            .collect())
     }
 
     /// The edges as (node1, node2 or None, data) tuples, data a dict with the weight,
@@ -416,6 +610,94 @@ impl Matching {
             })
             .collect()
     }
+}
+
+/// Pairs of nodes as a (k, 2) array, -1 for the boundary.
+fn pairs_array(pairs: &[(usize, Option<usize>)]) -> Array2<i64> {
+    Array2::from_shape_fn((pairs.len(), 2), |(i, j)| match (j, pairs[i]) {
+        (0, (u, _)) => u as i64,
+        (_, (_, v)) => v.map_or(-1, |v| v as i64),
+    })
+}
+
+/// A binary matrix (dense, or SciPy sparse) as its number of rows and, for each column,
+/// the rows of its ones, ascending.
+fn matrix_columns(x: &Bound<'_, PyAny>, name: &str) -> PyResult<(usize, Vec<Vec<usize>>)> {
+    let np = x.py().import("numpy")?;
+    let (shape, rows, cols, data) = if x.hasattr("tocsc")? {
+        // A copy: PyMatching drops the zeros of the caller's matrix.
+        let m = x.call_method0("tocsc")?.call_method0("copy")?;
+        m.call_method0("sum_duplicates")?;
+        m.call_method0("eliminate_zeros")?;
+        let m = m.call_method0("tocoo")?;
+        (
+            m.getattr("shape")?,
+            m.getattr("row")?,
+            m.getattr("col")?,
+            m.getattr("data")?,
+        )
+    } else {
+        let m = np.call_method1("atleast_2d", (x,))?.getattr("T")?;
+        let ones = m.call_method0("nonzero")?;
+        if ones.len()? != 2 {
+            return Err(err(format!("`{name}` must be a 2D matrix")));
+        }
+        let shape = m.getattr("T")?.getattr("shape")?;
+        let data = m.get_item(&ones)?;
+        (shape, ones.get_item(1)?, ones.get_item(0)?, data)
+    };
+    let others = np.call_method1("not_equal", (&data, 1))?;
+    if others.call_method0("any")?.is_truthy()? {
+        let bad = data.get_item(others)?.get_item(0)?;
+        return Err(err(format!(
+            "`{name}` must only contain zeros and ones, but the element {} was found.",
+            bad.str()?
+        )));
+    }
+    let int64 = |a: Bound<'_, PyAny>| -> PyResult<Vec<i64>> {
+        Ok(a.call_method1("astype", ("int64",))?
+            .extract::<PyReadonlyArray1<'_, i64>>()?
+            .as_array()
+            .to_vec())
+    };
+    let (num_rows, num_cols): (usize, usize) = shape.extract()?;
+    let mut columns = vec![Vec::new(); num_cols];
+    for (r, c) in int64(rows)?.into_iter().zip(int64(cols)?) {
+        columns[c as usize].push(r as usize);
+    }
+    Ok((num_rows, columns))
+}
+
+/// A number for all of `n` items, or an array of one each.
+fn per_item(
+    x: Option<&Bound<'_, PyAny>>,
+    default: f64,
+    n: usize,
+    name: &str,
+    item: &str,
+) -> PyResult<Vec<f64>> {
+    let Some(x) = x else {
+        return Ok(vec![default; n]);
+    };
+    if let Ok(v) = x.extract::<f64>() {
+        return Ok(vec![v; n]);
+    }
+    let arr = x
+        .py()
+        .import("numpy")?
+        .call_method1("asarray", (x, "float64"))?;
+    let v = arr
+        .extract::<PyReadonlyArray1<'_, f64>>()
+        .map_err(|_| err(format!("`{name}` must be a number or a 1D array")))?
+        .as_array()
+        .to_vec();
+    if v.len() != n {
+        return Err(err(format!(
+            "`{name}` has length {} but there are {n} {item}s in the check matrix",
+            v.len()
+        )));
+    }
+    Ok(v)
 }
 
 fn load(text: &str, correlations: bool) -> PyResult<Matching> {

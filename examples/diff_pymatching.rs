@@ -4,7 +4,7 @@
 //!
 //! A case is a detector error model in Stim's text or a graph built edge by edge, plus
 //! shots (lists of detection events). For each shot: the prediction and weight, the
-//! solution's edges, and with correlations the correlated prediction, weight and edges;
+//! solution's edges and matched pairs, and with correlations the correlated prediction, weight and edges;
 //! or the error message.
 
 use rust_matching::{Dem, Matching, MergeStrategy};
@@ -88,22 +88,30 @@ fn run(case: &Value) -> Value {
         .iter()
         .map(|s| {
             let events = usizes(s);
+            let pairs = m
+                .decode_to_matched_pairs(&events)
+                .map_or_else(|e| json!(e.to_string()), edges);
             if m.num_observables() > 64 {
-                let mut out = match m.decode_to_observables(&events) {
-                    Ok(obs) => json!({ "obs": obs }),
+                let mut out = match m.decode_to_observables_with_weight(&events) {
+                    Ok((obs, w)) => json!({ "obs": obs, "weight": w }),
                     Err(e) => return json!({ "error": e.to_string() }),
                 };
                 out["edges"] = m
                     .decode_to_edges(&events)
                     .map_or_else(|e| json!(e.to_string()), edges);
                 if correlated {
-                    out["cobs"] = json!(m.decode_to_observables_correlated(&events).unwrap());
+                    let (obs, w) = m
+                        .decode_to_observables_correlated_with_weight(&events)
+                        .unwrap();
+                    out["cobs"] = json!(obs);
+                    out["cweight"] = json!(w);
                     out["cedges"] = edges(m.decode_to_edges_correlated(&events).unwrap());
                 }
+                out["pairs"] = pairs;
                 return out;
             }
             let mut out = match m.decode_with_weight(&events) {
-                Ok((obs, w)) => json!({ "obs": obs, "weight": w }),
+                Ok((obs, w)) => json!({ "obs": obs, "weight": w, "pairs": pairs }),
                 Err(e) => return json!({ "error": e.to_string() }),
             };
             out["edges"] = m

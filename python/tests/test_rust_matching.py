@@ -139,8 +139,10 @@ def test_more_than_64_observables():
     np.testing.assert_array_equal(
         rm.decode_batch(packed, bit_packed_shots=True, bit_packed_predictions=True),
         pm.decode_batch(packed, bit_packed_shots=True, bit_packed_predictions=True))
-    with pytest.raises(ValueError, match="weight"):
-        rm.decode(shots[0], return_weight=True)
+    want, want_w = pm.decode_batch(shots, return_weights=True)
+    got, got_w = rm.decode_batch(shots, return_weights=True)
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_allclose(got_w, want_w, rtol=1e-12)
 
 
 def test_errors_are_value_errors():
@@ -214,3 +216,187 @@ def test_batches_too_large_to_return_are_refused():
             with pytest.raises(ValueError, match="smaller batches"):
                 m.decode_batch(shots, bit_packed_shots=packed_in,
                                bit_packed_predictions=packed_out)
+
+
+def assert_same_graph(rm, pm):
+    assert (rm.num_nodes, rm.num_detectors, rm.num_fault_ids, rm.num_edges) == (
+        pm.num_nodes, pm.num_detectors, pm.num_fault_ids, pm.num_edges)
+    for (u, v, a), (x, y, b) in zip(rm.edges(), pm.edges()):
+        # A merge that replaces an edge may leave its ends in either order.
+        assert (u, v) == (x, y)
+        assert a["fault_ids"] == b["fault_ids"]
+        assert a["weight"] == pytest.approx(b["weight"], rel=1e-12)
+        assert a["error_probability"] == pytest.approx(b["error_probability"], rel=1e-12)
+
+
+def random_check_matrix(rng, rows, cols):
+    h = np.zeros((rows, cols), dtype=np.uint8)
+    for j in range(cols):
+        h[rng.choice(rows, min(rows, int(rng.choice([0, 1, 2, 2, 2, 2]))), replace=False), j] = 1
+    return h
+
+
+def test_check_matrices_match_pymatching():
+    from scipy.sparse import coo_matrix, csc_matrix, csr_matrix
+
+    rng = np.random.default_rng(11)
+    forms = [lambda h: h, lambda h: h.tolist(), lambda h: h.astype(bool), lambda h: h.astype(float),
+             csc_matrix, csr_matrix, coo_matrix]
+    unmatched = 0
+    for case in range(300):
+        rows, cols = int(rng.integers(1, 12)), int(rng.integers(1, 90))
+        h = random_check_matrix(rng, rows, cols)
+        kw = {}
+        if rng.random() < 0.7:
+            kw["weights"] = (float(rng.uniform(0.1, 5)) if rng.random() < 0.3
+                             else rng.choice([rng.uniform(0.1, 5, cols),
+                                              rng.uniform(-1, 5, cols),
+                                              rng.integers(1, 6, cols).astype(float)]))
+        if rng.random() < 0.4:
+            kw["error_probabilities"] = rng.uniform(0.01, 0.4, cols) if rng.random() < 0.7 else 0.1
+        reps = int(rng.choice([1, 1, 2, 4]))
+        if rng.random() < 0.8:
+            kw["repetitions"] = reps
+            if rng.random() < 0.6:
+                kw["timelike_weights"] = rng.uniform(0.1, 5, rows) if rng.random() < 0.6 else 2
+                kw["measurement_error_probabilities"] = (
+                    rng.uniform(0.01, 0.4, rows) if rng.random() < 0.6 else 0.2)
+        else:
+            reps = 1
+        if rng.random() < 0.4:
+            kw["faults_matrix"] = (rng.random((int(rng.integers(1, 80)), cols)) < 0.2).astype(int)
+        if rng.random() < 0.5:
+            kw["use_virtual_boundary_node"] = True
+        if rng.random() < 0.5:
+            kw["merge_strategy"] = str(rng.choice(["independent", "keep-original", "replace"]))
+        form = forms[case % len(forms)]
+        pm = pymatching.Matching.from_check_matrix(h, **kw)
+        make = rust_matching.Matching if case % 2 else rust_matching.Matching.from_check_matrix
+        rm = make(form(h), **kw)
+        assert_same_graph(rm, pm)
+        for _ in range(10):
+            s = (rng.random((rows, reps)) < 0.3).astype(np.uint8)
+            if reps == 1 and rng.random() < 0.5:
+                s = s[:, 0]
+            try:
+                want, want_w = pm.decode(s, return_weight=True)
+            except ValueError:
+                unmatched += 1
+                with pytest.raises(ValueError):
+                    rm.decode(s)
+                continue
+            got, got_w = rm.decode(s, return_weight=True)
+            np.testing.assert_array_equal(got, want)
+            assert got_w == pytest.approx(want_w, rel=1e-12, abs=1e-12)
+            np.testing.assert_array_equal(rm.decode_to_edges_array(s), pm.decode_to_edges_array(s))
+            try:
+                pairs = pm.decode_to_matched_dets_array(s)
+            except ValueError:
+                with pytest.raises(ValueError, match="negative weights"):
+                    rm.decode_to_matched_dets_array(s)
+                continue
+            np.testing.assert_array_equal(rm.decode_to_matched_dets_array(s), pairs)
+            assert rm.decode_to_matched_dets_dict(s) == pm.decode_to_matched_dets_dict(s)
+    assert 0 < unmatched < 2000
+
+
+def test_the_check_matrix_decoder_corrects_the_error():
+    """Without PyMatching: the decoded columns reproduce the syndrome, with a weight no
+    larger than the error's."""
+    rng = np.random.default_rng(12)
+    d = 40
+    h = np.zeros((d - 1, d), dtype=int)  # repetition code
+    h[np.arange(d - 1), np.arange(d - 1)] = h[np.arange(d - 1), np.arange(1, d)] = 1
+    weights = rng.uniform(1, 2, d)
+    m = rust_matching.Matching(h, weights=weights)
+    for _ in range(200):
+        error = (rng.random(d) < 0.2).astype(int)
+        correction, w = m.decode(h @ error % 2, return_weight=True)
+        np.testing.assert_array_equal(h @ correction % 2, h @ error % 2)
+        assert w == pytest.approx(weights @ correction, rel=1e-6)
+        assert w <= weights @ error + 1e-6
+
+
+def test_check_matrix_input_is_left_alone_and_checked():
+    from scipy.sparse import csc_matrix
+
+    M = rust_matching.Matching
+    h = csc_matrix(([1, 0, 1], [0, 1, 1], [0, 2, 3]), shape=(2, 2))  # an explicit zero
+    m = M(h)
+    assert h.nnz == 3 and m.num_edges == 2
+    good = [[1, 1, 0], [0, 1, 1]]
+    for bad, kw, match in [
+        ([[2, 1], [0, 1]], {}, "element 2"),
+        ([[-1, 1]], {}, "element -1"),
+        ([[0.5, 1]], {}, "element 0.5"),
+        ([[float("nan"), 1]], {}, "element nan"),
+        (csc_matrix(([1, 1], [0, 0], [0, 2]), shape=(2, 1)), {}, "element 2"),  # twice the same
+        ([[1], [1], [1]], {}, "column 0 has 3 ones"),
+        (np.ones((2, 2, 2)), {}, "2D"),
+        (good, {"weights": [1, 2]}, "length 2"),
+        (good, {"weights": np.ones((3, 1))}, "1D"),
+        (good, {"weights": float("nan")}, "NaN"),
+        (good, {"error_probabilities": [0.1, 0.1, 2]}, "not between"),
+        (good, {"error_probabilities": float("nan")}, "not between"),
+        (good, {"faults_matrix": [[1, 0]]}, "2 columns"),
+        (good, {"faults_matrix": [[1, 0, 3]]}, "element 3"),
+        (good, {"merge_strategy": "magic"}, "magic"),
+        (good, {"repetitions": 0}, "at least 1"),
+        (good, {"repetitions": 2, "timelike_weights": [1, 2, 3]}, "length 3"),
+        (good, {"repetitions": 2, "measurement_error_probabilities": [1]}, "length 1"),
+        (good, {"repetitions": 2**62}, "largest supported"),
+        (np.zeros((1, 200_000)), {"repetitions": 2**20}, "columns to add"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            M(bad, **kw)
+    assert M(np.zeros((0, 3)), repetitions=2**62).num_edges == 0
+    assert M(np.zeros((3, 0))).num_detectors == 3
+
+
+def test_the_constructor_takes_stim_objects():
+    import networkx
+
+    c = circuit("surface_code:rotated_memory_x", 3, 0.01)
+    dem = c.detector_error_model(decompose_errors=True)
+    dets, _ = sample(c, 300)
+    M = rust_matching.Matching
+    want = M.from_detector_error_model(dem, enable_correlations=True).decode_batch(
+        dets, enable_correlations=True)
+    for graph in [c, dem]:
+        got = M(graph, enable_correlations=True).decode_batch(dets, enable_correlations=True)
+        np.testing.assert_array_equal(got, want)
+    assert M().num_nodes == 0
+    with pytest.raises(TypeError, match="NetworkX"):
+        M(networkx.Graph())
+
+
+def test_syndromes_of_the_wrong_shape_are_refused():
+    h = [[1, 1, 0], [0, 1, 1]]
+    m = rust_matching.Matching(h, repetitions=3)  # 6 detectors and a boundary node
+    pm = pymatching.Matching(h, repetitions=3)
+    for shape in [(6,), (7,), (2, 3), (3, 2), (1, 6), (5,), (8,), (2, 2), (6, 2), (), (2, 3, 1)]:
+        s = np.zeros(shape, dtype=np.uint8)
+        try:
+            pm.decode(s)
+        except ValueError:
+            for f in [m.decode, m.decode_to_edges_array, m.decode_to_matched_dets_array]:
+                with pytest.raises(ValueError, match="shape"):
+                    f(s)
+        else:
+            assert m.decode(s).tolist() == [0, 0, 0]
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_weights_past_64_observables_match_pymatching(correlated):
+    c = circuit("surface_code:rotated_memory_x", 5, 0.01)
+    text = str(c.detector_error_model(decompose_errors=True)) + "\nerror(0.001) D0 L90"
+    dem = stim.DetectorErrorModel(text)
+    kw = dict(enable_correlations=correlated)
+    pm = pymatching.Matching.from_detector_error_model(dem, **kw)
+    rm = rust_matching.Matching.from_detector_error_model(dem, **kw)
+    dets, _ = sample(c, 1000)
+    want, want_w = pm.decode_batch(dets, return_weights=True, **kw)
+    got, got_w = rm.decode_batch(dets, return_weights=True, **kw)
+    np.testing.assert_array_equal(got, want)
+    assert_weights(got_w, want_w)
+    assert rm.decode(dets[0], return_weight=True, **kw)[1] == got_w[0]

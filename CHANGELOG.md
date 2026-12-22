@@ -24,14 +24,20 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
 - `decode_batch` (and its correlated form): shots bit-packed as Stim writes them
   (`b8`), predictions bit-packed back, as PyMatching's `decode_batch` with
   `bit_packed_shots` and `bit_packed_predictions`.
+- `decode_to_matched_pairs`: which detection events are matched to each other or to the
+  boundary (PyMatching's `decode_to_matched_dets_array`).
+- `ensure_num_nodes` and `ensure_num_observables`, for nodes and observables on no edge.
 - Any number of observables: `decode_to_observables` (and its correlated form) gives
-  the flipped observables as a list. Past 64 the prediction is read off the solution's
+  the flipped observables as a list, `decode_to_observables_with_weight` the solution's
+  weight too. Past 64 the prediction is read off the solution's
   edges, as PyMatching does; `decode` and the other `u64` forms refuse such graphs.
 
 ### Python (not on PyPI yet)
 - `python/`: a PyMatching-compatible `Matching` (`from_detector_error_model`,
+  `from_check_matrix` with repetitions and a faults matrix, both also through `Matching(...)`,
   `add_edge`, `decode`, `decode_batch` with bit-packed shots and predictions,
-  `decode_to_edges_array`, correlations) and sinter decoders
+  `decode_to_edges_array`, `decode_to_matched_dets_array`, `decode_to_matched_dets_dict`,
+  correlations) and sinter decoders
   (`rust_matching.sinter_decoders()`).
 
 ### Fixed, compared with PyMatching 2.4
@@ -52,4 +58,10 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   - `L9223372036854775807` (2^63 - 1), which encodes as the separator `^`.
 
 ### Not ported yet
-- Decoding to matched pairs.
+From PyMatching's Python class:
+- `add_noise`.
+- `from_stim_circuit`, `from_stim_circuit_file`: pass the circuit to `Matching(...)`.
+- NetworkX and rustworkx: loading, `to_networkx`, `to_rustworkx`; `draw`.
+- `load_from_check_matrix`: use `from_check_matrix`.
+- Queries: `has_edge`, `get_edge_data`, `has_boundary_edge`, `get_boundary_edge_data`
+  (see `edges()`), the `boundary` property, `ensure_num_fault_ids`.

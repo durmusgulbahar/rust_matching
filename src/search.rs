@@ -268,14 +268,33 @@ impl Solver {
         (n, nb)
     }
 
-    /// PyMatching's `decode_detection_events_to_edges`: the edges of a minimum-weight
-    /// solution as (node, neighbor or `NONE`), each once.
-    pub fn decode_to_edges(&mut self, events: &[usize]) -> Result<Vec<(u32, u32)>, Error> {
+    /// Decodes, leaving the matched pairs in `match_edges`. Returns the weight.
+    fn decode_collecting_matches(&mut self, events: &[usize]) -> Result<i64, Error> {
         self.match_edges.clear();
         self.collect_match_edges = true;
         let res = self.decode(events);
         self.collect_match_edges = false;
-        res?;
+        Ok(res?.weight)
+    }
+
+    /// PyMatching's `decode_detection_events_to_match_edges`: the pairs of detection events
+    /// matched to each other, or to the boundary (`NONE`).
+    pub fn decode_to_matched_pairs(&mut self, events: &[usize]) -> Result<Vec<(u32, u32)>, Error> {
+        if self.negative_weight_sum != 0 {
+            return Err(Error::Unsupported(
+                "Decoding to matched detection events not supported for graphs containing edges \
+                 with negative weights."
+                    .to_string(),
+            ));
+        }
+        self.decode_collecting_matches(events)?;
+        Ok(self.match_edges.iter().map(|m| (m.from, m.to)).collect())
+    }
+
+    /// PyMatching's `decode_detection_events_to_edges`: the edges of a minimum-weight
+    /// solution as (node, neighbor or `NONE`), each once; and the solution's weight.
+    pub fn decode_to_edges(&mut self, events: &[usize]) -> Result<(Vec<(u32, u32)>, i64), Error> {
+        let weight = self.decode_collecting_matches(events)?;
         let mut edges = Vec::new();
         for i in 0..self.search.negative_edges.len() {
             let (u, v) = self.search.negative_edges[i];
@@ -309,7 +328,7 @@ impl Solver {
                 i += 1;
             }
         }
-        Ok(edges)
+        Ok((edges, weight))
     }
 
     /// Lowers the weights implied by a first-pass solution (PyMatching's
@@ -358,7 +377,7 @@ impl Solver {
     /// correlated with them, decode again.
     pub fn decode_correlated(&mut self, events: &[usize]) -> Result<MatchingResult, Error> {
         self.check_correlations_loaded()?;
-        let edges = self.decode_to_edges(events)?;
+        let (edges, _) = self.decode_to_edges(events)?;
         self.reweight_for_edges(&edges);
         let res = self.decode(events);
         self.undo_reweights();
@@ -369,9 +388,9 @@ impl Solver {
     pub fn decode_to_edges_correlated(
         &mut self,
         events: &[usize],
-    ) -> Result<Vec<(u32, u32)>, Error> {
+    ) -> Result<(Vec<(u32, u32)>, i64), Error> {
         self.check_correlations_loaded()?;
-        let edges = self.decode_to_edges(events)?;
+        let (edges, _) = self.decode_to_edges(events)?;
         self.reweight_for_edges(&edges);
         let res = self.decode_to_edges(events);
         self.undo_reweights();
