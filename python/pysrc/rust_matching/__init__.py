@@ -22,12 +22,14 @@ from rust_matching._core import Matching, __version__
 __all__ = ["Matching", "sinter_decoders", "__version__"]
 
 
-def sinter_decoders():
+def sinter_decoders(reweighting_strength=1.0):
     """Decoders for ``sinter.collect(..., custom_decoders=...)``: ``"rust_matching"``
-    and ``"rust_matching_correlated"`` (two-pass correlated matching)."""
+    and ``"rust_matching_correlated"`` (two-pass correlated matching, with the
+    ``reweighting_strength`` of ``Matching.decode``)."""
     from rust_matching._sinter import RustMatchingDecoder
 
     return {
         "rust_matching": RustMatchingDecoder(),
-        "rust_matching_correlated": RustMatchingDecoder(correlated=True),
+        "rust_matching_correlated": RustMatchingDecoder(
+            correlated=True, reweighting_strength=reweighting_strength),
     }

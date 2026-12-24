@@ -105,6 +105,14 @@ impl Matching {
         )))
     }
 
+    /// Correlated decoding only, as in PyMatching: other calls ignore the strength.
+    fn set_strength(&mut self, correlated: bool, strength: f64) -> PyResult<()> {
+        if correlated {
+            self.inner.set_reweighting_strength(strength).map_err(err)?;
+        }
+        Ok(())
+    }
+
     /// One shot: predicted observables as indices, and the weight.
     fn decode_events(
         &mut self,
@@ -410,15 +418,20 @@ impl Matching {
 
     /// Decodes one shot (a 1D array, one entry per detector, nonzero = fired): the
     /// predicted observable flips as a uint8 array of length `num_fault_ids`, and the
-    /// solution weight with `return_weight=True`.
-    #[pyo3(signature = (syndrome, *, return_weight = false, enable_correlations = false))]
+    /// solution weight with `return_weight=True`. With `enable_correlations=True`, a
+    /// `reweighting_strength` below 1 lowers the weights of correlated edges less, which is
+    /// safer at low error rates (arXiv:2610.26785); 1 is PyMatching 2.4's rule.
+    #[pyo3(signature = (syndrome, *, return_weight = false, enable_correlations = false,
+        reweighting_strength = 1.0))]
     fn decode<'py>(
         &mut self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
         return_weight: bool,
         enable_correlations: bool,
+        reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
+        self.set_strength(enable_correlations, reweighting_strength)?;
         let width = self.dense_width()?;
         let events = self.syndrome_events(syndrome)?;
         let (obs, w) = py
@@ -439,7 +452,8 @@ impl Matching {
     /// num_fault_ids) uint8 array, packed into (shots, ceil(num_fault_ids / 8)) bytes
     /// with `bit_packed_predictions=True`; and the weights with `return_weights=True`.
     #[pyo3(signature = (shots, *, return_weights = false, bit_packed_shots = false,
-        bit_packed_predictions = false, enable_correlations = false))]
+        bit_packed_predictions = false, enable_correlations = false, reweighting_strength = 1.0))]
+    #[allow(clippy::too_many_arguments)] // PyMatching's signature
     fn decode_batch<'py>(
         &mut self,
         py: Python<'py>,
@@ -448,7 +462,9 @@ impl Matching {
         bit_packed_shots: bool,
         bit_packed_predictions: bool,
         enable_correlations: bool,
+        reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
+        self.set_strength(enable_correlations, reweighting_strength)?;
         let width = self.dense_width()?;
         let arr = as_u8(shots)?;
         let rows: PyReadonlyArray2<'_, u8> = arr
@@ -538,13 +554,15 @@ impl Matching {
 
     /// The edges of a minimum-weight solution as a (k, 2) int64 array, -1 for the
     /// boundary, in PyMatching's order.
-    #[pyo3(signature = (syndrome, *, enable_correlations = false))]
+    #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_edges_array<'py>(
         &mut self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
         enable_correlations: bool,
+        reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        self.set_strength(enable_correlations, reweighting_strength)?;
         let events = self.syndrome_events(syndrome)?;
         let edges = py
             .detach(|| {

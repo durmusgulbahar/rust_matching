@@ -3,7 +3,7 @@
 //! A line-by-line port of PyMatching 2's `Mwpm`, `AltTreeNode` and the decoding driver
 //! (`process_timeline_until_completion`, `shatter_blossom_and_extract_matches`).
 
-use super::flooder::{AltEdge, CEdge, MwpmEvent, NONE, RegionEdge, Solver};
+use super::flooder::{AltEdge, CEdge, MwpmEvent, NONE, RegionEdge, Solver, radius_index};
 use crate::Error;
 use std::mem;
 
@@ -386,7 +386,11 @@ impl Solver {
         }
         let (m_region, m_edge, radius) = {
             let r = &self.regions[region as usize];
-            (r.match_region, r.match_edge, self.radii[region as usize])
+            (
+                r.match_region,
+                r.match_edge,
+                self.radii[radius_index(region)],
+            )
         };
         let sub = self.nodes[m_edge.from as usize].region_that_arrived_top;
         self.regions[sub as usize].match_region = m_region;
@@ -414,7 +418,7 @@ impl Solver {
             (
                 r.match_region,
                 r.match_edge,
-                self.radii[region as usize],
+                self.radii[radius_index(region)],
                 r.blossom_children.is_empty(),
             )
         };
@@ -427,7 +431,7 @@ impl Solver {
                 }
                 let res = MatchingResult {
                     obs: edge.obs,
-                    weight: radius.y() + self.radii[m as usize].y(),
+                    weight: radius.y() + self.radii[radius_index(m)].y(),
                 };
                 self.free_region(m);
                 self.free_region(region);
@@ -468,6 +472,7 @@ impl Solver {
         }
         self.queue.clear();
         self.regions.clear();
+        self.radii.truncate(1);
         self.free_regions.clear();
         self.alts.clear();
         self.free_alts.clear();
