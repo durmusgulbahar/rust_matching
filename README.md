@@ -183,33 +183,36 @@ of plain matching's errors):
 - plain and correlated decoding;
 - load time, memory, latency and threads.
 
-Full reports: [`benches/results`](benches/results). Predictions were identical in all
-252 measurements (84 per platform).
+Full reports: [`benches/results`](benches/results), of `22d1699` on 2026-12-24 and 25.
+Predictions were identical in all 336 measurements (84 per platform).
 
 Ratio = rust_matching time / PyMatching time, geometric mean [range] (below 1:
-rust_matching is faster):
+rust_matching is faster). Memory is for models above 5 MB:
 
 | platform | plain, p ≤ 0.002 | plain, p ≥ 0.005 | correlated, p ≤ 0.002 | correlated, p ≥ 0.005 | load time | memory |
 |---|---|---|---|---|---|---|
-| Apple M3 (macOS) | 0.79 [0.45–0.97] | 0.99 [0.49–1.09] | 0.81 [0.57–1.00] | 0.93 [0.48–1.08] | 0.46 | 0.48 |
-| AMD EPYC 9V74 (Linux, GitHub runner) | 0.81 [0.38–1.05] | 0.90 [0.47–1.07] | 0.80 [0.45–1.07] | 0.84 [0.37–1.09] | 0.41 | 0.51 |
-| Neoverse-V3 (Linux ARM64, GitHub runner) | 0.74 [0.54–1.00] | 0.81 [0.59–1.02] | 0.61 [0.43–1.01] | 0.64 [0.47–0.99] | 0.36 | 0.52 |
+| Apple M3 (macOS) | 0.75 [0.51–0.90] | 0.82 [0.52–0.86] | 0.79 [0.60–0.90] | 0.81 [0.51–0.94] | 0.47 | 0.48 |
+| AMD Ryzen 5 7500F (Linux, WSL2) | 0.82 [0.47–0.99] | 0.81 [0.51–0.97] | 0.77 [0.47–1.03] | 0.75 [0.41–1.00] | 0.46 | 0.51 |
+| AMD EPYC 7763 (Linux, GitHub runner) | 0.83 [0.74–0.97] | 0.83 [0.59–1.00] | 0.78 [0.61–0.98] | 0.77 [0.52–0.97] | 0.46 | 0.51 |
+| Neoverse-V3 (Linux ARM64, GitHub runner) | 0.73 [0.54–0.92] | 0.77 [0.56–0.91] | 0.62 [0.40–0.94] | 0.64 [0.43–0.91] | 0.37 | 0.54 |
 
+- **Slower than PyMatching in 2 of the 336 rows,** by 3% and by less than 1%: the
+  repetition code at d = 25.
 - **Faster where models are large:** large distances, correlated decoding and long
-  repetition codes. Correlated d = 25 at p = 0.001 on the M3: 109 µs per shot against
-  173 µs.
-- **At high noise, plain decoding is about even:** up to 9% slower in some rows.
+  repetition codes. Correlated d = 25 at p = 0.001 on the M3: 102 µs per shot against
+  153 µs. The gain is smallest at d = 5, 1–10% in many rows.
 - **About half the memory and under half the load time** for a decoder. For example, the
-  rotated d = 25 correlated decoder: 129 MB against 294 MB, built in 188 ms against
+  rotated d = 25 correlated decoder: 129 MB against 295 MB, built in 196 ms against
   313 ms.
-- **Latency on the M3, rotated d = 25, p = 0.001, plain:** 36.5 µs median, 52 µs at
-  p99, 126 µs at worst.
+- **Latency on the M3, rotated d = 25, p = 0.001, plain:** 36 µs median, 49 µs at
+  p99, 139 µs at worst.
 - **Threads:** a decoder clone per thread scales with physical cores. Rotated d = 21,
-  p = 0.001: 1.95× at 2 threads; at 4 threads, 3.0× on the M3 and 3.4× on the 4-core
-  ARM runner. PyMatching's `decode_batch` uses one thread.
+  p = 0.001, plain: 2.0× at 2 threads; at 4 threads, 3.8× on the M3 and the Ryzen, and 3.9×
+  on the 4-core ARM runner. PyMatching's `decode_batch` uses one thread.
 
 GitHub runners are shared, so their times are a rough guide. The median spread of
-repeats is 1–6%.
+repeats is 1–3%; between two runs on the Ryzen the times of one build differed by 1%
+(median) and at most 19%.
 
 To reproduce:
 - `python benches/detailed.py`: the full report, on your machine (about 15 minutes;
