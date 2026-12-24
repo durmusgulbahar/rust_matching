@@ -49,6 +49,9 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   largest weight; for example, one event 70 edges from the boundary of a distance-140
   repetition code with non-integer weights. PyMatching keeps the cached radius in an
   `int32_t`.
+- Correlated models with parallel errors just below probability 0.5 load. Merging them can
+  round their weight to a tiny negative number, and PyMatching then refuses the model
+  (its issue 196), depending on the order of the errors.
 - Ties no longer depend on the order of the detection events: events are sorted first.
 - Bad input returns an error where PyMatching accepts it silently or misbehaves:
   - NaN weights;

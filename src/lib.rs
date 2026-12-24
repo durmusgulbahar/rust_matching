@@ -277,6 +277,7 @@ impl Matching {
         m.num_observables = m.num_observables.max(loader.num_observables as usize);
         if correlations {
             m.populate_implied_weights(&loader.joint);
+            m.clear_rounded_weights();
             m.correlations = true;
         } else {
             m.loaded_without_correlations = true;
@@ -1054,6 +1055,24 @@ impl Graph {
                     e.implied.push((other.0, other.1, pj / marginal));
                 }
             }
+        }
+    }
+
+    /// Merging errors just below probability 0.5 can round their weight, almost 0, to a tiny
+    /// negative number. No error of a correlated model is above 0.5, so 0 is closer to the
+    /// truth. PyMatching refuses such a model (its issue 196) when a reweighting rule meets
+    /// the edge; only those edges are changed, to keep its results everywhere else.
+    fn clear_rounded_weights(&mut self) {
+        if self.edges.iter().all(|e| e.weight >= 0.0) {
+            return;
+        }
+        let rules = self.edges.iter().flat_map(|e| &e.implied);
+        let reweighted: Vec<usize> = rules
+            .filter(|&&(_, _, q)| implied_weight(q, 1.0) > 0.0)
+            .filter_map(|&(u, v, _)| self.index.get(&(u, v)).copied())
+            .collect();
+        for k in reweighted {
+            self.edges[k].weight = self.edges[k].weight.max(0.0);
         }
     }
 
