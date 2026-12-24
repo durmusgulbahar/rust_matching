@@ -1395,6 +1395,19 @@ mod tests {
     }
 
     #[test]
+    fn failed_decodes_do_not_use_up_memory() {
+        let mut m = Matching::new();
+        m.add_edge(0, 1, &[0], 1.0, None, MergeStrategy::SmallestWeight)
+            .unwrap();
+        for _ in 0..100 {
+            assert_eq!(m.decode(&[0]), Err(crate::Error::NoPerfectMatching));
+            let s = m.solver.as_ref().unwrap();
+            assert_eq!((s.radii.len(), s.regions.len(), s.alts.len()), (1, 0, 0));
+            assert_eq!(m.decode(&[0, 1]), Ok(1));
+        }
+    }
+
+    #[test]
     fn errors_leave_the_decoder_usable() {
         let mut m = Matching::new();
         m.add_edge(0, 1, &[0], 2.0, None, MergeStrategy::Disallow)
