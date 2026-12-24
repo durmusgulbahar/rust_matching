@@ -24,7 +24,11 @@ its text), `from_detector_error_model_file`, `from_check_matrix` (`weights`,
 `set_boundary_nodes`, `decode`, `decode_batch` (`bit_packed_shots`,
 `bit_packed_predictions`, `return_weights`), `decode_to_edges_array`,
 `decode_to_matched_dets_array`, `decode_to_matched_dets_dict`, `edges`, and
-`enable_correlations` for two-pass correlated matching. Any number of observables. Errors
+`enable_correlations` for two-pass correlated matching. At low error rates pass
+`reweighting_strength` below 1 with it (`decode`, `decode_batch`, `decode_to_edges_array`,
+and `sinter_decoders(reweighting_strength=...)`): the default, 1, is PyMatching's rule,
+which can do worse than plain matching there
+([details](../README.md#correlated-matching-at-low-error-rates)). Any number of observables. Errors
 raise `ValueError`.
 
 From a check matrix (dense, or SciPy sparse), one edge per column:

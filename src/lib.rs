@@ -104,8 +104,8 @@ struct UserEdge {
     observables: Vec<usize>,
     weight: f64,
     probability: f64,
-    /// Correlated matching: weights `(node1, node2, weight)` implied for other edges
-    /// when this one is in the first-pass solution (`node2` may be the boundary).
+    /// Correlated matching: `(node1, node2, q)` for other edges, `q` the probability that
+    /// they flip given that this one did (`node2` may be the boundary).
     implied: Vec<(usize, usize, f64)>,
 }
 
@@ -118,6 +118,14 @@ type JointProbabilities = BTreeMap<(usize, usize), BTreeMap<(usize, usize), f64>
 
 fn bernoulli_xor(p1: f64, p2: f64) -> f64 {
     p1 * (1.0 - p2) + p2 * (1.0 - p1)
+}
+
+/// Weight of an edge that flips with probability `q`, given that the first pass used an
+/// edge correlated with it. Never negative: the probability is at most 0.5.
+fn implied_weight(q: f64, reweighting_strength: f64) -> f64 {
+    let q = reweighting_strength * q;
+    let q = if q < 0.5 { q } else { 0.5 };
+    ((1.0 - q) / q).ln()
 }
 
 /// Weight of two independent parallel edges with weights `a` and `b`
@@ -157,10 +165,21 @@ pub struct EdgeData<'a> {
 /// Cloning is cheap in memory: clones share the graph (copied only when a clone changes
 /// it) and each gets its own decoder state, so one clone per thread is the way to decode
 /// in parallel.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Matching {
     graph: Arc<Graph>,
     solver: Option<Solver>,
+    reweighting_strength: f64,
+}
+
+impl Default for Matching {
+    fn default() -> Matching {
+        Matching {
+            graph: Arc::default(),
+            solver: None,
+            reweighting_strength: 1.0,
+        }
+    }
 }
 
 /// The graph as the user built it (PyMatching's `UserGraph`).
@@ -214,7 +233,7 @@ impl Matching {
     /// one error are recorded as correlated: when the first pass of
     /// [`Matching::decode_correlated`] uses an edge, the edges correlated with it get
     /// weight `ln((1-q)/q)`, `q` the probability that they flip given that it did (at most
-    /// 0.5). Errors with probability above 0.5, undecomposed hyperedges and parts without
+    /// 0.5; see [`Matching::set_reweighting_strength`]). Errors with probability above 0.5, undecomposed hyperedges and parts without
     /// detectors are refused, as PyMatching does.
     pub fn from_dem_with_correlations(dem: &Dem) -> Result<Matching, Error> {
         Matching::load_dem(dem, true)
@@ -264,7 +283,7 @@ impl Matching {
         }
         Ok(Matching {
             graph: Arc::new(m),
-            solver: None,
+            ..Matching::default()
         })
     }
 
@@ -381,7 +400,9 @@ impl Matching {
         for e in &self.graph.edges {
             max_abs = max_abs.max(e.weight.abs());
             all_integral &= e.weight.round() == e.weight;
-            for &(i, j, w) in &e.implied {
+            for &(i, j, q) in &e.implied {
+                // The scale does not depend on the reweighting strength.
+                let w = implied_weight(q, 1.0);
                 max_abs = max_abs.max(w.abs());
                 all_integral &= w.round() == w;
                 let Some(&k) = self.graph.index.get(&(i, j)) else {
@@ -559,7 +580,8 @@ impl Matching {
         let node = |v: usize| if v == BOUNDARY { NONE } else { v as u32 };
         let mut rules: Vec<Vec<ImpliedWeight>> = vec![Vec::new(); s.adj_node.len()];
         let mut add_rules = |s: &Solver, at: u32, e: &UserEdge| -> Result<(), Error> {
-            for &(i, j, w) in &e.implied {
+            for &(i, j, q) in &e.implied {
+                let w = implied_weight(q, self.reweighting_strength);
                 let a = slot(s, i, node(j));
                 let b = if j == BOUNDARY {
                     Some(NONE)
@@ -571,7 +593,8 @@ impl Matching {
                         "Edge rewrite rule refers to edge ({i}, {j}), which is not in the matching graph"
                     )));
                 };
-                let weight = ((w * nc).round() as i32 * 2).unsigned_abs();
+                // Saturates for tiny strengths; such a rule never lowers a weight.
+                let weight = ((w * nc).round() * 2.0) as u32;
                 rules[at as usize].push(ImpliedWeight { a, b, weight });
             }
             Ok(())
@@ -649,6 +672,52 @@ impl Matching {
     /// Whether the graph was loaded with [`Matching::from_dem_with_correlations`].
     pub fn has_correlations(&self) -> bool {
         self.graph.correlations
+    }
+
+    /// How strongly correlated matching lowers the weights of correlated edges: 1, the
+    /// default, is PyMatching's rule.
+    pub fn reweighting_strength(&self) -> f64 {
+        self.reweighting_strength
+    }
+
+    /// Sets how strongly correlated matching lowers weights. After the first pass, an edge
+    /// that flips with probability `q` given the solution's edges is reweighted as if with
+    /// probability `min(strength * q, 0.5)`. The default, 1, is PyMatching 2.4's rule, with
+    /// identical predictions. The strength must be positive and finite; changing it rebuilds
+    /// the decoder at the next decode. Plain matching is not affected.
+    ///
+    /// **Below 1 is safer at low physical error rates.** Under circuit-level noise the
+    /// standard rule discounts several edges for the same first-pass edge, although only one
+    /// of them can be explained by it. The second pass may then prefer a wrong correction
+    /// made of discounted edges, and fail on `(d - 1) / 2` faults, which a distance `d` code
+    /// should correct. The best strength falls with the error rate: see
+    /// [arXiv:2610.26785](https://arxiv.org/abs/2610.26785), which introduces this
+    /// parameter, and PyMatching's issue 193 and pull request 188.
+    ///
+    /// ```
+    /// use rust_matching::{Dem, Matching};
+    ///
+    /// // D2 D3 flips with probability 0.4 given D0 D1.
+    /// let dem: Dem = "error(0.14285714285714285) D0 D1
+    /// error(0.14285714285714285) D2 D3
+    /// error(0.08) D0 D1 ^ D2 D3".parse().unwrap();
+    /// let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+    /// m.set_reweighting_strength(0.5).unwrap();
+    /// let (_, weight) = m.decode_correlated_with_weight(&[0, 1, 2, 3]).unwrap();
+    /// // Both edges get the weight of probability 0.5 * 0.4.
+    /// assert!((weight - 2.0 * (0.8f64 / 0.2).ln()).abs() < 1e-3);
+    /// ```
+    pub fn set_reweighting_strength(&mut self, strength: f64) -> Result<(), Error> {
+        if !(strength > 0.0 && strength.is_finite()) {
+            return Err(Error::Unsupported(format!(
+                "The reweighting strength must be positive and finite, not {strength}."
+            )));
+        }
+        if strength != self.reweighting_strength {
+            self.reweighting_strength = strength;
+            self.solver = None;
+        }
+        Ok(())
     }
 
     /// Two-pass correlated matching (PyMatching's `decode(..., enable_correlations=True)`):
@@ -982,10 +1051,7 @@ impl Graph {
             }
             for (&other, &pj) in row {
                 if other != key {
-                    // A weight is never made negative: at most probability 0.5.
-                    let ratio = pj / marginal;
-                    let q = if ratio < 0.5 { ratio } else { 0.5 };
-                    e.implied.push((other.0, other.1, ((1.0 - q) / q).ln()));
+                    e.implied.push((other.0, other.1, pj / marginal));
                 }
             }
         }

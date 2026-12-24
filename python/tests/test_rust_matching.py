@@ -400,3 +400,69 @@ def test_weights_past_64_observables_match_pymatching(correlated):
     np.testing.assert_array_equal(got, want)
     assert_weights(got_w, want_w)
     assert rm.decode(dets[0], return_weight=True, **kw)[1] == got_w[0]
+
+
+def test_a_low_reweighting_strength_restores_the_distance(tmp_path):
+    """A distance 3 code corrects every single fault. Standard correlated matching does not
+    (PyMatching issue 193, arXiv:2610.26785); the counts are those of PyMatching's PR 188."""
+    dem = circuit("surface_code:rotated_memory_z", 3, 0.001).detector_error_model(
+        decompose_errors=True).flattened()
+    errors = [e.targets_copy() for e in dem if e.type == "error"]
+    dets = np.zeros((len(errors), dem.num_detectors), dtype=np.uint8)
+    obs = np.zeros((len(errors), dem.num_observables), dtype=np.uint8)
+    for i, targets in enumerate(errors):
+        for t in targets:
+            if t.is_relative_detector_id():
+                dets[i, t.val] ^= 1
+            elif t.is_logical_observable_id():
+                obs[i, t.val] ^= 1
+    m = rust_matching.Matching.from_detector_error_model(dem, enable_correlations=True)
+    packed = np.packbits(dets, axis=1, bitorder="little")
+    dem_path, shots_path, out_path = tmp_path / "m.dem", tmp_path / "s.b8", tmp_path / "o.b8"
+    dem.to_file(dem_path)
+    packed.tofile(shots_path)
+    assert (m.decode_batch(dets) == obs).all()
+    for strength, wrong in [(1.0, 6), (0.5, 2), (0.2, 0), (0.1, 0), (0.05, 0)]:
+        kw = dict(enable_correlations=True, reweighting_strength=strength)
+        got = m.decode_batch(dets, **kw)
+        assert (got != obs).any(axis=1).sum() == wrong
+        np.testing.assert_array_equal([m.decode(s, **kw) for s in dets], got)
+        decoder = rust_matching.sinter_decoders(strength)["rust_matching_correlated"]
+        want = np.packbits(got, axis=1, bitorder="little")
+        np.testing.assert_array_equal(
+            decoder.compile_decoder_for_dem(dem=dem).decode_shots_bit_packed(
+                bit_packed_detection_event_data=packed), want)
+        decoder.decode_via_files(
+            num_shots=len(dets), num_dets=dem.num_detectors, num_obs=dem.num_observables,
+            dem_path=dem_path, dets_b8_in_path=shots_path,
+            obs_predictions_b8_out_path=out_path, tmp_dir=tmp_path)
+        np.testing.assert_array_equal(
+            np.fromfile(out_path, dtype=np.uint8).reshape(want.shape), want)
+
+
+def test_reweighting_strength_changes_weights_and_edges():
+    # D2 D3 flips with probability 0.4 given D0 D1; the detour through D4 costs less than
+    # its own probability, 0.2, and more than probability 0.4.
+    m = rust_matching.Matching.from_detector_error_model("""
+        error(0.14285714285714285) D0 D1
+        error(0.14285714285714285) D2 D3
+        error(0.08) D0 D1 ^ D2 D3
+        error(0.45) D2 D4
+        error(0.3) D3 D4""", enable_correlations=True)
+    shot = np.array([1, 1, 1, 1, 0], dtype=np.uint8)
+    direct, detour = [[0, 1], [2, 3]], [[0, 1], [2, 4], [3, 4]]
+    for strength, edges in [(1.0, direct), (0.5, detour), (1.0, direct)]:
+        got = m.decode_to_edges_array(shot, enable_correlations=True,
+                                      reweighting_strength=strength)
+        assert sorted(sorted(e) for e in got.tolist()) == edges
+    # Weights: the default is 1, and plain decoding ignores the strength.
+    kw = dict(return_weight=True, enable_correlations=True)
+    assert m.decode(shot, **kw)[1] == m.decode(shot, reweighting_strength=1.0, **kw)[1]
+    assert m.decode(shot, **kw)[1] < m.decode(shot, reweighting_strength=0.5, **kw)[1]
+    m.decode(shot, reweighting_strength=0.0)
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        for f in (m.decode, m.decode_to_edges_array):
+            with pytest.raises(ValueError, match="positive"):
+                f(shot, enable_correlations=True, reweighting_strength=bad)
+        with pytest.raises(ValueError, match="positive"):
+            m.decode_batch(shot[None], enable_correlations=True, reweighting_strength=bad)

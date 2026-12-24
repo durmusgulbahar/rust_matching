@@ -13,6 +13,10 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   `from_dem_with_correlations`).
 - Decoding to observables, with the solution weight, and to edges. Correlated
   (two-pass) matching.
+- `set_reweighting_strength` (Python: `reweighting_strength`): weaker discounts in
+  correlated matching, for low error rates, where the standard rule loses the code's
+  distance (arXiv:2610.26785, PyMatching issue 193). The same definition as PyMatching's
+  open pull request 188. The default, 1, keeps PyMatching 2.4's results.
 - `Error`: what went wrong, by kind (`Parse` with the line, `InvalidModel`,
   `InvalidSyndrome`, `NoPerfectMatching`, `Unsupported`); messages worded as
   PyMatching's where it has the same error.

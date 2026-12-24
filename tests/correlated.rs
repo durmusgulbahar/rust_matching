@@ -8,8 +8,10 @@
 //! - Independent checks: the edges of a solution explain the syndrome and add up to the
 //!   solution's weight; correlations only ever lower weights, and a graph without
 //!   correlated errors decodes the same with and without them.
+//! - The reweighting strength: with a low one, a distance 3 code corrects every single
+//!   fault again (arXiv:2610.26785); weights follow the formula.
 
-use rust_matching::dem::OBSERVABLE_BIT;
+use rust_matching::dem::{OBSERVABLE_BIT, SEPARATOR};
 use rust_matching::{Dem, DemInstruction, Matching};
 use serde::Deserialize;
 
@@ -280,4 +282,105 @@ fn correlations_lower_weights_and_need_correlated_errors() {
         g.decode_to_edges(&[1]).unwrap(),
         vec![(0, Some(1)), (0, None)]
     );
+}
+
+/// Every single error of a distance 3 surface code memory (Stim, circuit-level noise 0.001,
+/// `decompose_errors=True`): how many are decoded wrongly.
+fn wrong_single_faults(dem: &Dem, decode: &mut dyn FnMut(&[usize]) -> u64) -> usize {
+    let mut wrong = 0;
+    for instruction in &dem.instructions {
+        let DemInstruction::Error { targets, .. } = instruction else {
+            continue;
+        };
+        let (mut events, mut observables) = (std::collections::BTreeSet::new(), 0);
+        for &t in targets.iter().filter(|&&t| t != SEPARATOR) {
+            if t & OBSERVABLE_BIT != 0 {
+                observables ^= 1 << (t & !OBSERVABLE_BIT);
+            } else if !events.remove(&(t as usize)) {
+                events.insert(t as usize);
+            }
+        }
+        let events: Vec<usize> = events.into_iter().collect();
+        wrong += usize::from(decode(&events) != observables);
+    }
+    wrong
+}
+
+#[test]
+fn a_low_reweighting_strength_restores_the_distance() {
+    let dem: Dem = include_str!("data/surface_d3.dem").parse().unwrap();
+    let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+    assert_eq!(
+        wrong_single_faults(&dem, &mut |e| m.decode(e).unwrap()),
+        0,
+        "plain matching"
+    );
+    // The standard rule fails on 6 of the 286, as PyMatching 2.4 does. The other counts are
+    // those of PyMatching's pull request 188.
+    for (strength, want) in [(1.0, 6), (0.5, 2), (0.2, 0), (0.1, 0), (0.05, 0), (1.0, 6)] {
+        m.set_reweighting_strength(strength).unwrap();
+        let wrong = wrong_single_faults(&dem, &mut |e| m.decode_correlated(e).unwrap());
+        assert_eq!(wrong, want, "strength {strength}");
+    }
+}
+
+#[test]
+fn the_reweighting_strength_scales_the_probability() {
+    // Edges 0-1 and 2-3 have probability 0.2 each, and 0.08 / 0.2 = 0.4 given the other.
+    let dem = Dem {
+        instructions: vec![
+            err(1.0 / 7.0, &[0, 1]),
+            err(1.0 / 7.0, &[2, 3]),
+            err(0.08, &[0, 1, SEPARATOR, 2, 3]),
+        ],
+    };
+    let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+    let all = [0, 1, 2, 3];
+    assert_eq!(m.reweighting_strength(), 1.0);
+    let default = m.decode_correlated_with_weight(&all).unwrap();
+    let plain = m.decode_with_weight(&all).unwrap();
+    // Above 1.25 the probability is capped at 0.5; below 0.5 the edge's own probability,
+    // 0.2, is higher and stays.
+    for strength in [
+        2.0,
+        1.25,
+        1.0,
+        0.8,
+        0.5,
+        0.3,
+        1e-9,
+        1e-300,
+        f64::MIN_POSITIVE,
+    ] {
+        m.set_reweighting_strength(strength).unwrap();
+        let q = (0.4 * strength).clamp(0.2, 0.5);
+        let (_, w) = m.decode_correlated_with_weight(&all).unwrap();
+        let want = 2.0 * ((1.0 - q) / q).ln();
+        assert!((w - want).abs() < 1e-5, "{strength}: {w}, not {want}");
+        assert_eq!(m.decode_with_weight(&all).unwrap(), plain);
+        assert_eq!(m.clone().decode_correlated_with_weight(&all).unwrap().1, w);
+    }
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let e = m.set_reweighting_strength(bad).unwrap_err().to_string();
+        assert!(e.contains("positive"), "{e}");
+    }
+    m.set_reweighting_strength(1.0).unwrap();
+    assert_eq!(m.decode_correlated_with_weight(&all).unwrap(), default);
+
+    // Given the other, each edge has probability 0.09 / 0.0982, above 0.5: the strength
+    // applies before the cap.
+    let dem = Dem {
+        instructions: vec![
+            err(0.01, &[0, 1]),
+            err(0.01, &[2, 3]),
+            err(0.09, &[0, 1, SEPARATOR, 2, 3]),
+        ],
+    };
+    let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+    for (strength, q) in [(1.0, 0.5f64), (0.5, 0.045 / 0.0982), (0.2, 0.018 / 0.0982)] {
+        m.set_reweighting_strength(strength).unwrap();
+        let (_, w) = m.decode_correlated_with_weight(&all).unwrap();
+        let want = 2.0 * ((1.0 - q) / q).ln();
+        assert!((w - want).abs() < 1e-5, "{strength}: {w}, not {want}");
+    }
 }

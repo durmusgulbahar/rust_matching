@@ -7,7 +7,9 @@ algorithm.
 - **Bit-identical to PyMatching 2.4:** same predictions and weights on every shot.
   Weights are discretized as PyMatching does, so ties break the same way.
 - **Correlated matching** (PyMatching's `enable_correlations`), decoding to edges and to
-  matched pairs of detection events.
+  matched pairs of detection events. A
+  [reweighting strength](#correlated-matching-at-low-error-rates) keeps it better than
+  plain matching at low error rates.
 - **Stim's detector error models** (`.dem` text) are read directly.
 - **No dependencies.** A decoder clones cheaply: the graph is shared, so one clone per
   thread scales across cores.
@@ -106,6 +108,55 @@ ends. Example: one detection event 70 edges from the boundary, in a line of unif
 non-integer weights (a distance-140 repetition code). rust_matching keeps it in 64 bits.
 Results below the threshold are unchanged, bit for bit.
 
+### Correlated matching at low error rates
+Standard correlated matching, PyMatching's rule and the default here, can do **worse than
+plain matching** at low physical error rates. Under circuit-level noise it discounts
+several edges for one first-pass edge, although that edge explains only one of them. The
+second pass may then prefer a wrong correction made of discounted edges, and fail on
+(d − 1)/2 faults, which a distance d code should correct. This is a known problem, not
+found by us: it was reported in [arXiv:2610.26785](https://arxiv.org/abs/2610.26785)
+(C. Hernando-Fuente et al., 2026) and in PyMatching's
+[issue 193](https://github.com/oscarhiggott/PyMatching/issues/193).
+
+The remedy is the paper's regularization, with the meaning it has in PyMatching's open
+[pull request 188](https://github.com/oscarhiggott/PyMatching/pull/188):
+`set_reweighting_strength(s)` in Rust, `reweighting_strength=s` in Python. An edge that
+flips with probability q given the first pass is reweighted as if with min(s·q, 0.5). The
+default, s = 1, keeps PyMatching 2.4's results bit for bit, **so the problem stays unless
+you set it**.
+
+Faults decoded wrongly (rotated surface code, memory Z, d rounds, p = 0.001; plain
+matching: none):
+
+| | s = 1 | 0.5 | 0.2 | 0.1 | 0.05 |
+|---|---|---|---|---|---|
+| d = 3, all 286 single faults | 6 | 2 | 0 | 0 | 0 |
+| d = 5, all 1,906,128 pairs (two-qubit gate noise only) | 1173 | 633 | 167 | 28 | 4 |
+
+Logical errors relative to plain matching (memory X, uniform circuit-level noise, the
+same Stim shots in each row; below 1 is better than plain; the last column is the number
+of plain matching's errors):
+
+| d, p | s = 1 | 0.5 | 0.2 | 0.1 | 0.05 | plain errors |
+|---|---|---|---|---|---|---|
+| 3, 0.0001 | 3.84 | 0.86 | 0.84 | 0.83 | 0.84 | 540 |
+| 3, 0.001 | 1.19 | 0.84 | 0.85 | 0.89 | 0.92 | 3517 |
+| 5, 0.0005 | 1.00 | 0.75 | 0.57 | 0.58 | 0.65 | 526 |
+| 5, 0.001 | 0.80 | 0.64 | 0.61 | 0.66 | 0.73 | 1175 |
+| 5, 0.005 | 0.74 | 0.74 | 0.81 | 0.90 | 0.96 | 16011 |
+| 7, 0.001 | 0.35 | 0.31 | 0.33 | 0.41 | 0.51 | 169 |
+| 7, 0.005 | 0.56 | 0.57 | 0.68 | 0.81 | 0.91 | 12211 |
+
+- **Choosing s:** the lower the error rate, the lower the best strength. In these rows 0.5
+  is never much worse than 1, and 0.2 is better at p ≤ 0.0005. The paper fits a curve, and
+  finds that too high is worse than too low. Sample your own circuit to calibrate.
+- **It is not a complete fix at every strength:** at d = 5 some pairs still fail at 0.05.
+- **The decomposition matters too** (issue 193): Stim's `decompose_errors` splits some
+  errors into three parts, two of them of the same type. Splitting every error into one X
+  and one Z part instead left no wrong single fault at d = 3 even at s = 1, and no wrong
+  pair at d = 5 at s = 0.1 (189 at s = 1, memory Z). rust_matching uses the
+  decomposition it is given.
+
 ### Ties
 - **Event order:** detection events are decoded in ascending order, as PyMatching
   does, so the answer doesn't depend on the order they are given in. Ties between
@@ -180,6 +231,9 @@ decoder for sinter (`rust_matching.sinter_decoders()`). They are tested against 
 - O. Higgott and C. Gidney, *Sparse Blossom: correcting a million errors per core
   second with minimum-weight matching*, Quantum 9, 1600 (2025), arXiv:2303.15933.
 - PyMatching: <https://github.com/oscarhiggott/PyMatching>.
+- C. Hernando-Fuente, J. Majaniemi, E. van Nieuwenburg and F. Frohnert, *Correlated
+  decoding loses the surface code's effective distance below threshold*,
+  arXiv:2610.26785 (2026): the reweighting strength.
 
 ## License
 Apache-2.0. Derived from PyMatching (Apache-2.0); see [NOTICE](NOTICE).
