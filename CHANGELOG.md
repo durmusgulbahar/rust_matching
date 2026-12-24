@@ -29,7 +29,9 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   (`b8`), predictions bit-packed back, as PyMatching's `decode_batch` with
   `bit_packed_shots` and `bit_packed_predictions`.
 - `decode_to_matched_pairs`: which detection events are matched to each other or to the
-  boundary (PyMatching's `decode_to_matched_dets_array`).
+  boundary (PyMatching's `decode_to_matched_dets_array`); and
+  `decode_to_matched_pairs_correlated`, which PyMatching 2.4 doesn't have.
+- `to_bytes` and `from_bytes`: a graph as bytes, to save it or send it to another process.
 - `ensure_num_nodes` and `ensure_num_observables`, for nodes and observables on no edge.
 - Any number of observables: `decode_to_observables` (and its correlated form) gives
   the flipped observables as a list, `decode_to_observables_with_weight` the solution's
@@ -41,14 +43,20 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
   `from_check_matrix` with repetitions and a faults matrix, both also through `Matching(...)`,
   `add_edge`, `decode`, `decode_batch` with bit-packed shots and predictions,
   `decode_to_edges_array`, `decode_to_matched_dets_array`, `decode_to_matched_dets_dict`,
-  correlations) and sinter decoders
+  `from_stim_circuit`, `from_stim_circuit_file`, correlations) and sinter decoders
   (`rust_matching.sinter_decoders()`).
+- Beyond PyMatching 2.4: `Matching` objects can be pickled and copied, and
+  `decode_to_matched_dets_array` and `decode_to_matched_dets_dict` take
+  `enable_correlations`.
 
 ### Fixed, compared with PyMatching 2.4
 - Decoding no longer hangs once a region grows past 2^31. That is about 64 edges at the
   largest weight; for example, one event 70 edges from the boundary of a distance-140
   repetition code with non-integer weights. PyMatching keeps the cached radius in an
   `int32_t`.
+- Correlated models with parallel errors just below probability 0.5 load. Merging them can
+  round their weight to a tiny negative number, and PyMatching then refuses the model
+  (its issue 196), depending on the order of the errors.
 - Ties no longer depend on the order of the detection events: events are sorted first.
 - Bad input returns an error where PyMatching accepts it silently or misbehaves:
   - NaN weights;
@@ -64,7 +72,6 @@ First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
 ### Not ported yet
 From PyMatching's Python class:
 - `add_noise`.
-- `from_stim_circuit`, `from_stim_circuit_file`: pass the circuit to `Matching(...)`.
 - NetworkX and rustworkx: loading, `to_networkx`, `to_rustworkx`; `draw`.
 - `load_from_check_matrix`: use `from_check_matrix`.
 - Queries: `has_edge`, `get_edge_data`, `has_boundary_edge`, `get_boundary_edge_data`

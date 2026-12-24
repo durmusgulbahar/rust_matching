@@ -1,6 +1,9 @@
 """rust_matching's Python package against PyMatching 2.4: the same predictions, edges and
 errors, through every input and output form, and as a sinter decoder."""
 
+import copy
+import multiprocessing
+import pickle
 import platform
 import sys
 
@@ -466,3 +469,128 @@ def test_reweighting_strength_changes_weights_and_edges():
                 f(shot, enable_correlations=True, reweighting_strength=bad)
         with pytest.raises(ValueError, match="positive"):
             m.decode_batch(shot[None], enable_correlations=True, reweighting_strength=bad)
+
+
+def reweighted_by_hand(dem, first_pass, strength):
+    """The weights of the second pass, from the model alone: an edge correlated with one of
+    the first pass has probability min(0.5, strength * P(both) / P(the first))."""
+    marginal, joint = {}, {}
+    for e in dem.flattened():
+        if e.type != "error":
+            continue
+        p = e.args_copy()[0]
+        parts = [tuple(sorted(t.val for t in part if t.is_relative_detector_id()))
+                 for part in e.target_groups()]
+        for a in parts:
+            q = marginal.get(a, 0.0)
+            marginal[a] = p * (1 - q) + q * (1 - p)
+            for b in parts:
+                if a != b:
+                    q = joint.get((a, b), 0.0)
+                    joint[a, b] = p * (1 - q) + q * (1 - p)
+    weights = {a: np.log((1 - p) / p) for a, p in marginal.items()}
+    for (a, b), p in joint.items():
+        if a in first_pass:
+            q = min(0.5, strength * p / marginal[a])
+            weights[b] = min(weights[b], np.log((1 - q) / q))
+    return weights
+
+
+@pytest.mark.parametrize("strength", [1.0, 0.3])
+def test_correlated_matched_dets(strength):
+    """PyMatching 2.4 has no correlated matched pairs (its issue 161): compared with its
+    plain ones on a graph reweighted by hand."""
+    c = circuit("surface_code:rotated_memory_x", 5, 0.02)
+    rng = np.random.default_rng(3)
+    dem = stim.DetectorErrorModel()  # random probabilities, so that no two matchings tie
+    for e in c.detector_error_model(decompose_errors=True).flattened():
+        if e.type == "error":
+            dem.append("error", e.args_copy()[0] * rng.uniform(0.5, 1.5), e.targets_copy())
+    dets, _ = sample(c, 150)
+    pm = pymatching.Matching.from_detector_error_model(dem)
+    rm = rust_matching.Matching.from_detector_error_model(dem, enable_correlations=True)
+    kw = dict(enable_correlations=True, reweighting_strength=strength)
+    changed = 0
+    for s in dets:
+        first = {tuple(sorted(x for x in e if x >= 0))
+                 for e in pm.decode_to_edges_array(s).tolist()}
+        by_hand = pymatching.Matching()
+        for nodes, w in reweighted_by_hand(dem, first, strength).items():
+            if len(nodes) == 1:
+                by_hand.add_boundary_edge(nodes[0], weight=w)
+            else:
+                by_hand.add_edge(*nodes, weight=w)
+        padded = s[:by_hand.num_detectors]
+        want = {frozenset(p) for p in by_hand.decode_to_matched_dets_array(padded).tolist()}
+        got = rm.decode_to_matched_dets_array(s, **kw)
+        assert {frozenset(p) for p in got.tolist()} == want
+        as_dict = rm.decode_to_matched_dets_dict(s, **kw)
+        assert {frozenset((u, -1 if v is None else v)) for u, v in as_dict.items()} == want
+        np.testing.assert_array_equal(rm.decode_to_matched_dets_array(s),
+                                      pm.decode_to_matched_dets_array(s))
+        changed += want != {frozenset(p) for p in pm.decode_to_matched_dets_array(s).tolist()}
+    assert changed > 10
+    with pytest.raises(ValueError, match="positive"):
+        rm.decode_to_matched_dets_array(dets[0], enable_correlations=True,
+                                        reweighting_strength=0)
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_stim_circuits_match_pymatching(tmp_path, correlated):
+    c = circuit("surface_code:rotated_memory_x", 5, 0.01)
+    path = tmp_path / "c.stim"
+    c.to_file(path)
+    dets, _ = sample(c, 1000)
+    kw = dict(enable_correlations=correlated)
+    want = pymatching.Matching.from_stim_circuit(c, **kw).decode_batch(dets, **kw)
+    for m in (rust_matching.Matching.from_stim_circuit(c, **kw),
+              rust_matching.Matching.from_stim_circuit_file(path, **kw),
+              rust_matching.Matching.from_stim_circuit_file(str(path), **kw)):
+        np.testing.assert_array_equal(m.decode_batch(dets, **kw), want)
+    with pytest.raises(TypeError, match="stim.Circuit"):
+        rust_matching.Matching.from_stim_circuit("H 0")
+    with pytest.raises((ValueError, OSError)):
+        rust_matching.Matching.from_stim_circuit_file(tmp_path / "missing.stim")
+
+
+def decode_in_worker(args):
+    m, shots, kw = args
+    return m.decode_batch(shots, return_weights=True, **kw)
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_pickle_and_copy(correlated):
+    c = circuit("surface_code:rotated_memory_x", 5, 0.01)
+    kw = dict(enable_correlations=correlated)
+    m = rust_matching.Matching.from_stim_circuit(c, **kw)
+    dets, _ = sample(c, 1000)
+    want = m.decode_batch(dets, return_weights=True, **kw)
+    copies = [pickle.loads(pickle.dumps(m, protocol=p)) for p in range(2, 6)]
+    copies += [copy.copy(m), copy.deepcopy(m)]
+    for other in copies:
+        assert (other.edges(), repr(other)) == (m.edges(), repr(m))
+        for a, b in zip(other.decode_batch(dets, return_weights=True, **kw), want):
+            np.testing.assert_array_equal(a, b)
+    # A copy is its own graph.
+    copies[-1].add_boundary_edge(0, weight=0.0, merge_strategy="replace")
+    assert copies[-1].edges() != m.edges()
+    # Sent to other processes, the usual reason to pickle.
+    with multiprocessing.get_context("spawn").Pool(2) as pool:
+        parts = pool.map(decode_in_worker, [(m, dets[:500], kw), (m, dets[500:], kw)])
+    for a, b in zip(map(np.concatenate, zip(*parts)), want):
+        np.testing.assert_array_equal(a, b)
+    with pytest.raises(ValueError, match="to_bytes"):
+        rust_matching.Matching().__setstate__(b"not a graph")
+
+
+def test_models_with_weights_rounded_below_zero_load():
+    """PyMatching issue 196: refused or not, depending on the order of the errors."""
+    lines = ["error(0.1) D0 D1 L0", "error(0.01) D0 D1 L0 ^ D2 D3",
+             "error(0.499999999999) D2 D3", "error(0.499999999999) D2 D3"]
+    filed, reordered = "\n".join(lines), "\n".join(lines[2:] + lines[:2])
+    kw = dict(enable_correlations=True)
+    pm = pymatching.Matching.from_detector_error_model(stim.DetectorErrorModel(reordered), **kw)
+    for text in (filed, reordered):
+        rm = rust_matching.Matching.from_detector_error_model(text, **kw)
+        for shot in ([0, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 1], [1, 1, 1, 1]):
+            np.testing.assert_array_equal(rm.decode(shot, **kw), pm.decode(shot, **kw))

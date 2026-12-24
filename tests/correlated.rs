@@ -384,3 +384,67 @@ fn the_reweighting_strength_scales_the_probability() {
         assert!((w - want).abs() < 1e-5, "{strength}: {w}, not {want}");
     }
 }
+
+/// PyMatching issue 196: merging parallel errors just below probability 0.5 can round
+/// their weight to a tiny negative number, and the model was refused. All these are valid.
+#[test]
+fn weights_rounded_below_zero_are_not_refused() {
+    let half = 0.499999999999;
+    let mut errors = vec![
+        err(0.1, &[0, 1, OBSERVABLE_BIT]),
+        err(0.01, &[0, 1, OBSERVABLE_BIT, SEPARATOR, 2, 3]),
+        err(half, &[2, 3]),
+        err(half, &[2, 3]),
+    ];
+    let model = |instructions: &[DemInstruction]| Dem {
+        instructions: instructions.to_vec(),
+    };
+    let mut plain = Matching::from_dem(&model(&errors)).unwrap();
+    assert!(plain.edge(2, Some(3)).unwrap().weight < 0.0, "no rounding");
+    let mut a = Matching::from_dem_with_correlations(&model(&errors)).unwrap();
+    assert_eq!(a.edge(2, Some(3)).unwrap().weight, 0.0);
+    errors.rotate_left(2);
+    let mut b = Matching::from_dem_with_correlations(&model(&errors)).unwrap();
+    for shot in 0..16usize {
+        let events: Vec<usize> = (0..4).filter(|d| shot >> d & 1 == 1).collect();
+        let (x, y) = (
+            a.decode_correlated_with_weight(&events),
+            b.decode_correlated_with_weight(&events),
+        );
+        assert_eq!(x, y, "{events:?}");
+        assert_eq!(x.is_ok(), [0, 3, 12, 15].contains(&shot), "{events:?}");
+        assert_eq!(a.decode(&events), plain.decode(&events), "{events:?}");
+    }
+    // PyMatching takes the model if no rule meets the edge, or only rules that make its
+    // weight 0 (given D0 D1, probability 1 here): the weight is left as it is.
+    for errors in [
+        [err(0.01, &[0, 1, SEPARATOR, 4]), err(0.01, &[2, 3])],
+        [err(0.2, &[0, 1, SEPARATOR, 2, 3]), err(0.2, &[4])],
+    ] {
+        let errors = [&errors[..], &[err(half, &[2, 3]), err(half, &[2, 3])]].concat();
+        let mut m = Matching::from_dem_with_correlations(&model(&errors)).unwrap();
+        assert!(m.edge(2, Some(3)).unwrap().weight < 0.0);
+        assert!(m.decode_correlated(&[0, 1, 2, 3]).is_ok());
+    }
+
+    // Forty errors near probability 0.4 between the same detectors.
+    let mut refused_before = 0;
+    for seed in 0..50u64 {
+        let mut errors = vec![err(0.1, &[0, 1]), err(0.01, &[0, 1, SEPARATOR, 2, 3])];
+        errors.extend((0..40).map(|i| {
+            let x = (seed * 40 + i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+            err(0.32 + 0.08 * x as f64 / (1 << 24) as f64, &[2, 3])
+        }));
+        let dem = model(&errors);
+        let w = Matching::from_dem(&dem)
+            .unwrap()
+            .edge(2, Some(3))
+            .unwrap()
+            .weight;
+        refused_before += usize::from(w < 0.0);
+        let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+        assert_eq!(m.edge(2, Some(3)).unwrap().weight, w.max(0.0));
+        assert!(m.decode_correlated(&[0, 1, 2, 3]).is_ok());
+    }
+    assert!(refused_before > 0, "the case is not reached");
+}

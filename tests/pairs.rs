@@ -107,3 +107,53 @@ fn sizes_can_be_raised_but_not_lowered() {
             .is_err()
     );
 }
+
+#[test]
+fn correlated_pairs_are_the_second_pass() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let dem: rust_matching::Dem = include_str!("data/surface_d3.dem").parse().unwrap();
+    let mut m = Matching::from_dem_with_correlations(&dem).unwrap();
+    let n = m.num_detectors();
+    let mut other_pairs = 0;
+    for seed in 1..=2000u64 {
+        // About a quarter of the detectors.
+        let bits = |k: u64| (seed * 2 + k).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - n);
+        let events: Vec<usize> = (0..n).filter(|d| bits(0) & bits(1) >> d & 1 == 1).collect();
+        let pairs = m.decode_to_matched_pairs_correlated(&events).unwrap();
+        // Every event once.
+        let mut ends: Vec<usize> = pairs
+            .iter()
+            .flat_map(|&(u, v)| [Some(u), v])
+            .flatten()
+            .collect();
+        ends.sort_unstable();
+        assert_eq!(ends, events);
+        // The solution's edges link the ends of each pair, or lead to the boundary.
+        let mut next: BTreeMap<usize, Vec<Option<usize>>> = BTreeMap::new();
+        for (u, v) in m.decode_to_edges_correlated(&events).unwrap() {
+            next.entry(u).or_default().push(v);
+            if let Some(v) = v {
+                next.entry(v).or_default().push(Some(u));
+            }
+        }
+        for &(u, v) in &pairs {
+            let (mut seen, mut queue) = (BTreeSet::from([Some(u)]), vec![u]);
+            while let Some(x) = queue.pop() {
+                for &y in next.get(&x).into_iter().flatten() {
+                    if seen.insert(y) {
+                        queue.extend(y);
+                    }
+                }
+            }
+            assert!(seen.contains(&v), "{events:?}: no path {u} to {v:?}");
+        }
+        // The weights are put back.
+        let plain = m.decode_to_matched_pairs(&events).unwrap();
+        assert_eq!(m.clone().decode_to_matched_pairs(&events).unwrap(), plain);
+        other_pairs += usize::from(plain != pairs);
+    }
+    assert!(other_pairs > 100, "{other_pairs}");
+    let mut plain = Matching::from_dem(&dem).unwrap();
+    let e = plain.decode_to_matched_pairs_correlated(&[0]).unwrap_err();
+    assert!(e.to_string().contains("enable_correlations=True"), "{e}");
+}
