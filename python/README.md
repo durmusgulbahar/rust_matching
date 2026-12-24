@@ -19,7 +19,7 @@ print((predictions != observables).any(axis=1).mean())
 ```
 
 Supported, as in PyMatching: `from_detector_error_model` (a `stim.DetectorErrorModel` or
-its text), `from_detector_error_model_file`, `from_check_matrix` (`weights`,
+its text), `from_detector_error_model_file`, `from_stim_circuit`, `from_stim_circuit_file`, `from_check_matrix` (`weights`,
 `error_probabilities`, `repetitions`, `faults_matrix`, ...), `add_edge`, `add_boundary_edge`,
 `set_boundary_nodes`, `decode`, `decode_batch` (`bit_packed_shots`,
 `bit_packed_predictions`, `return_weights`), `decode_to_edges_array`,
@@ -38,6 +38,10 @@ m = rust_matching.Matching([[1, 1, 0], [0, 1, 1]])
 m.decode([1, 0])                          # array([1, 0, 0]): column 0 explains it
 m.decode_to_matched_dets_array([1, 1])    # array([[0, 1]]): the two events are matched
 ```
+
+Not in PyMatching 2.4: a `Matching` can be pickled (and copied with `copy.deepcopy`), so it
+can be sent to other processes, and `decode_to_matched_dets_array` and
+`decode_to_matched_dets_dict` take `enable_correlations` too.
 
 Not there yet: NetworkX and rustworkx graphs, `draw`, `add_noise`, and queries of single
 edges (`edges()` lists them all). See the [changelog](../CHANGELOG.md).

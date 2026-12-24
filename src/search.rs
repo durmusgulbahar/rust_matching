@@ -396,4 +396,16 @@ impl Solver {
         self.undo_reweights();
         res
     }
+    /// The pairs matched by the second pass (PyMatching 2.4 doesn't have this).
+    pub fn decode_to_matched_pairs_correlated(
+        &mut self,
+        events: &[usize],
+    ) -> Result<Vec<(u32, u32)>, Error> {
+        self.check_correlations_loaded()?;
+        let (edges, _) = self.decode_to_edges(events)?;
+        self.reweight_for_edges(&edges);
+        let res = self.decode_to_matched_pairs(events);
+        self.undo_reweights();
+        res
+    }
 }

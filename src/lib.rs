@@ -26,8 +26,6 @@
 //!
 //! Any number of observables: [`Matching::decode`] gives the prediction as a 64-bit mask,
 //! [`Matching::decode_to_observables`] as a list, for graphs with more too.
-//!
-//! Not ported yet: decoding to matched pairs.
 #![warn(missing_docs)]
 
 pub mod dem;
@@ -35,6 +33,7 @@ mod error;
 mod flooder;
 mod mwpm;
 mod search;
+mod state;
 
 pub use dem::{Dem, DemInstruction};
 pub use error::Error;
@@ -952,6 +951,18 @@ impl Matching {
         let pairs = self
             .solver()?
             .decode_to_matched_pairs(&ascending(detection_events))?;
+        Ok(edges_out(pairs))
+    }
+
+    /// [`Matching::decode_to_matched_pairs`] with two-pass correlated matching: the pairs of
+    /// the second pass.
+    pub fn decode_to_matched_pairs_correlated(
+        &mut self,
+        detection_events: &[usize],
+    ) -> Result<Vec<(usize, Option<usize>)>, Error> {
+        let pairs = self
+            .solver()?
+            .decode_to_matched_pairs_correlated(&ascending(detection_events))?;
         Ok(edges_out(pairs))
     }
 

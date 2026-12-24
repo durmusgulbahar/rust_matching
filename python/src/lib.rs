@@ -105,6 +105,25 @@ impl Matching {
         )))
     }
 
+    fn matched_pairs(
+        &mut self,
+        py: Python<'_>,
+        syndrome: &Bound<'_, PyAny>,
+        correlated: bool,
+        strength: f64,
+    ) -> PyResult<Vec<(usize, Option<usize>)>> {
+        self.set_strength(correlated, strength)?;
+        let events = self.syndrome_events(syndrome)?;
+        py.detach(|| {
+            if correlated {
+                self.inner.decode_to_matched_pairs_correlated(&events)
+            } else {
+                self.inner.decode_to_matched_pairs(&events)
+            }
+        })
+        .map_err(err)
+    }
+
     /// Correlated decoding only, as in PyMatching: other calls ignore the strength.
     fn set_strength(&mut self, correlated: bool, strength: f64) -> PyResult<()> {
         if correlated {
@@ -166,10 +185,7 @@ impl Matching {
             });
         };
         if graph.hasattr("detector_error_model")? {
-            let kw = pyo3::types::PyDict::new(py);
-            kw.set_item("decompose_errors", true)?;
-            let dem = graph.call_method("detector_error_model", (), Some(&kw))?;
-            return Matching::from_detector_error_model(py, &dem, enable_correlations);
+            return Matching::from_stim_circuit(py, graph, enable_correlations);
         }
         if graph.get_type().name()? == "DetectorErrorModel" {
             return Matching::from_detector_error_model(py, graph, enable_correlations);
@@ -335,6 +351,51 @@ impl Matching {
         let text =
             std::fs::read_to_string(&path).map_err(|e| err(format!("{}: {e}", path.display())))?;
         py.detach(|| load(&text, enable_correlations))
+    }
+
+    /// The graph of a `stim.Circuit`'s detector error model, with its errors decomposed.
+    #[staticmethod]
+    #[pyo3(signature = (circuit, *, enable_correlations = false))]
+    fn from_stim_circuit(
+        py: Python<'_>,
+        circuit: &Bound<'_, PyAny>,
+        enable_correlations: bool,
+    ) -> PyResult<Matching> {
+        if !circuit.hasattr("detector_error_model")? {
+            return Err(PyTypeError::new_err(format!(
+                "`circuit` must be a `stim.Circuit`, not {}",
+                circuit.get_type()
+            )));
+        }
+        let kw = pyo3::types::PyDict::new(py);
+        kw.set_item("decompose_errors", true)?;
+        let dem = circuit.call_method("detector_error_model", (), Some(&kw))?;
+        Matching::from_detector_error_model(py, &dem, enable_correlations)
+    }
+
+    /// `from_stim_circuit` for a `.stim` file. Needs stim.
+    #[staticmethod]
+    #[pyo3(signature = (path, *, enable_correlations = false))]
+    fn from_stim_circuit_file(
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        enable_correlations: bool,
+    ) -> PyResult<Matching> {
+        let stim = py.import("stim")?;
+        let circuit = stim
+            .getattr("Circuit")?
+            .call_method1("from_file", (path,))?;
+        Matching::from_stim_circuit(py, &circuit, enable_correlations)
+    }
+
+    /// Pickling, and with it `copy.deepcopy` and sending a graph to another process.
+    fn __getstate__<'py>(&self, py: Python<'py>) -> Bound<'py, pyo3::types::PyBytes> {
+        pyo3::types::PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
+        self.inner = rust_matching::Matching::from_bytes(state).map_err(err)?;
+        Ok(())
     }
 
     /// Adds the edge (node1, node2), flipping the observables `fault_ids`.
@@ -578,29 +639,29 @@ impl Matching {
 
     /// The detection events matched to each other, as a (k, 2) int64 array, -1 for the
     /// boundary, in PyMatching's order. Not for graphs with negative weights.
+    #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_matched_dets_array<'py>(
         &mut self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
+        enable_correlations: bool,
+        reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyArray2<i64>>> {
-        let events = self.syndrome_events(syndrome)?;
-        let pairs = py
-            .detach(|| self.inner.decode_to_matched_pairs(&events))
-            .map_err(err)?;
+        let pairs = self.matched_pairs(py, syndrome, enable_correlations, reweighting_strength)?;
         Ok(pairs_array(&pairs).into_pyarray(py))
     }
 
     /// The same matching as a dict from each detection event to the one it is matched to,
     /// or to None for the boundary.
+    #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_matched_dets_dict(
         &mut self,
         py: Python<'_>,
         syndrome: &Bound<'_, PyAny>,
+        enable_correlations: bool,
+        reweighting_strength: f64,
     ) -> PyResult<std::collections::BTreeMap<usize, Option<usize>>> {
-        let events = self.syndrome_events(syndrome)?;
-        let pairs = py
-            .detach(|| self.inner.decode_to_matched_pairs(&events))
-            .map_err(err)?;
+        let pairs = self.matched_pairs(py, syndrome, enable_correlations, reweighting_strength)?;
         Ok(pairs
             .into_iter()
             .flat_map(|(u, v)| [Some((u, v)), v.map(|v| (v, Some(u)))])

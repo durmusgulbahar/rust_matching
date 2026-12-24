@@ -11,6 +11,7 @@ algorithm.
   [reweighting strength](#correlated-matching-at-low-error-rates) keeps it better than
   plain matching at low error rates.
 - **Stim's detector error models** (`.dem` text) are read directly.
+- **Saved graphs:** `to_bytes` and `from_bytes`; in Python, pickle.
 - **No dependencies.** A decoder clones cheaply: the graph is shared, so one clone per
   thread scales across cores.
 

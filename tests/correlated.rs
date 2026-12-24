@@ -415,6 +415,17 @@ fn weights_rounded_below_zero_are_not_refused() {
         assert_eq!(x.is_ok(), [0, 3, 12, 15].contains(&shot), "{events:?}");
         assert_eq!(a.decode(&events), plain.decode(&events), "{events:?}");
     }
+    // PyMatching takes the model if no rule meets the edge, or only rules that make its
+    // weight 0 (given D0 D1, probability 1 here): the weight is left as it is.
+    for errors in [
+        [err(0.01, &[0, 1, SEPARATOR, 4]), err(0.01, &[2, 3])],
+        [err(0.2, &[0, 1, SEPARATOR, 2, 3]), err(0.2, &[4])],
+    ] {
+        let errors = [&errors[..], &[err(half, &[2, 3]), err(half, &[2, 3])]].concat();
+        let mut m = Matching::from_dem_with_correlations(&model(&errors)).unwrap();
+        assert!(m.edge(2, Some(3)).unwrap().weight < 0.0);
+        assert!(m.decode_correlated(&[0, 1, 2, 3]).is_ok());
+    }
 
     // Forty errors near probability 0.4 between the same detectors.
     let mut refused_before = 0;
