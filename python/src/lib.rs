@@ -758,7 +758,12 @@ fn per_item(
     let Some(x) = x else {
         return Ok(vec![default; n]);
     };
-    if let Ok(v) = x.extract::<f64>() {
+    // Older NumPy converts an array of one item to a number too, whatever `n` is.
+    let is_array = x
+        .getattr("ndim")
+        .and_then(|d| d.extract::<usize>())
+        .is_ok_and(|d| d > 0);
+    if !is_array && let Ok(v) = x.extract::<f64>() {
         return Ok(vec![v; n]);
     }
     let arr = x

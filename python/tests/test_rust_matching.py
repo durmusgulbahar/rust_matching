@@ -303,6 +303,25 @@ def test_check_matrices_match_pymatching():
     assert 0 < unmatched < 2000
 
 
+def test_one_element_arrays_are_not_numbers():
+    """Older NumPy (2.2) converts them to a number, which would then apply to every column."""
+    h = np.array([[1, 1, 0], [0, 1, 1]])
+    names = ("weights", "error_probabilities", "timelike_weights",
+             "measurement_error_probabilities")
+    for name in names:
+        for x in (np.array([0.1]), np.array([[0.1]]), [0.1]):
+            for make in (pymatching.Matching, rust_matching.Matching):
+                with pytest.raises(ValueError):
+                    make(h, repetitions=2, **{name: x})
+        # With one column and one row, the length is right.
+        one = {"repetitions": 2, name: np.array([0.1])}
+        assert_same_graph(rust_matching.Matching([[1]], **one), pymatching.Matching([[1]], **one))
+        # A number applies to all. NumPy's too, some of which PyMatching refuses.
+        pm = pymatching.Matching(h, repetitions=2, **{name: 0.5})
+        for x in (0.5, np.float64(0.5), np.float32(0.5), np.array(0.5)):
+            assert_same_graph(rust_matching.Matching(h, repetitions=2, **{name: x}), pm)
+
+
 def test_the_check_matrix_decoder_corrects_the_error():
     """Without PyMatching: the decoded columns reproduce the syndrome, with a weight no
     larger than the error's."""
