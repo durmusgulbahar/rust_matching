@@ -1,7 +1,10 @@
 name: CI
 
+# Not on every branch: a branch and main with the same commit would be tested twice, and
+# free macOS runners are scarce.
 on:
   push:
+    branches: [main, pypi-release]
   pull_request:
 
 # The jobs only read the repository. Actions are pinned to commits: tags can be moved.

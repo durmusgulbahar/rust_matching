@@ -60,7 +60,7 @@ Status: under development, **not published on crates.io yet**. See the
   (weights at the 2^24 limit, every merge strategy), and models and graphs with 65 to
   300 observables. Every shot is compared for predictions, weights, solution edges and
   correlated results.
-  CI runs 1500 new cases on every push.
+  CI runs 1500 new cases on every push to `main`.
   - 2026-12-17: 20,000 cases and 659,000 shots on Linux x86-64, with no difference.
   - A sabotage round (5 bugs planted in the decoder) was caught every time.
 - **Crash fuzzing** (`fuzz/`, `cargo fuzz`, nightly Rust). Three targets:
