@@ -60,7 +60,7 @@ Status: under development, **not published on crates.io yet**. See the
   (weights at the 2^24 limit, every merge strategy), and models and graphs with 65 to
   300 observables. Every shot is compared for predictions, weights, solution edges and
   correlated results.
-  CI runs 1500 new cases on every push.
+  CI runs 1500 new cases on every push to `main`.
   - 2026-12-17: 20,000 cases and 659,000 shots on Linux x86-64, with no difference.
   - 2026-12-22: 8,000 cases and 256,761 shots on another Linux x86-64 machine (Ryzen 5
     7500F, WSL2), with no difference.
