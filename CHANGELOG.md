@@ -3,9 +3,9 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 crate follows [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-28
 
-First release, 0.1.0: a Rust port of PyMatching 2.4's sparse blossom decoder.
+First release: a Rust port of PyMatching 2.4's sparse blossom decoder.
 
 ### Added
 - `Matching`: graphs built edge by edge (`add_edge`, `add_boundary_edge`, merge

@@ -39,7 +39,7 @@ its text), `from_detector_error_model_file`, `from_stim_circuit`, `from_stim_cir
 `reweighting_strength` below 1 with it (`decode`, `decode_batch`, `decode_to_edges_array`,
 and `sinter_decoders(reweighting_strength=...)`): the default, 1, is PyMatching's rule,
 which can do worse than plain matching there
-([details](../README.md#correlated-matching-at-low-error-rates)). Any number of observables. Errors
+([details](https://github.com/durmusgulbahar/rust_matching#correlated-matching-at-low-error-rates)). Any number of observables. Errors
 raise `ValueError`.
 
 From a check matrix (dense, or SciPy sparse), one edge per column:

@@ -23,8 +23,8 @@ let mut m = Matching::from_dem(&dem)?;
 let observables = m.decode(&[3, 17, 18])?; // fired detectors -> predicted flips (bit k = L k)
 ```
 
-Status: under development, **not published on crates.io yet**. See the
-[CHANGELOG](CHANGELOG.md).
+Install with `cargo add rust_matching`, or for [Python](#python) `pip install rust-matching`.
+Changes are in the [CHANGELOG](CHANGELOG.md).
 
 ## How it is tested
 - **Against PyMatching 2.4, exact** (`tests/matching.rs`, `tests/correlated.rs`): QEC

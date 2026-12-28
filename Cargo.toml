@@ -20,8 +20,6 @@ exclude = [
     "fuzz",
     ".github",
 ]
-# Not published yet: development and tests first (see the roadmap in the Rusq repository).
-publish = false
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
