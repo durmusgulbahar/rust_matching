@@ -59,9 +59,10 @@ edges (`edges()` lists them all). See the [changelog](https://github.com/durmusg
 
 ## Speed
 
-Decoding time against PyMatching 2.4 (Linux x86-64, one thread, 84 configurations of surface
-and repetition codes): 0.83 times on average, from 0.40 on large codes to 1.16, that is
-slower, on some distance-5 codes. Predictions were identical in all of them.
+Decoding time against PyMatching 2.4, one thread, plain and correlated, for surface and
+repetition codes (336 measurements on an Apple M3, two Linux x86-64 machines and one Linux
+ARM64 machine): 0.76 times on average, from 0.40 to 1.03. It was slower in 2 of them, by at
+most 3%. Predictions were identical in all of them.
 [Method and results](https://github.com/durmusgulbahar/rust_matching#performance).
 
 ## sinter
