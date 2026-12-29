@@ -11,10 +11,12 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::IntoPyDict;
 use rust_matching::{
     Dem, MAX_BATCH_OUTPUT, MAX_LOAD_STEPS, MAX_NODE_INDEX, MAX_PACKED_OBSERVABLES, MergeStrategy,
 };
+use std::sync::{Mutex, MutexGuard};
 
 fn err(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -66,6 +68,27 @@ fn as_u8<'py>(x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     }
 }
 
+/// Shots that are packed already: bytes, in an array of any type. Other numbers are an
+/// error, as a cast would change them.
+fn packed_bytes<'py>(shots: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let u8_type = numpy::dtype::<u8>(shots.py());
+    if shots
+        .cast::<PyUntypedArray>()?
+        .dtype()
+        .is_equiv_to(&u8_type)
+    {
+        return Ok(shots.clone());
+    }
+    let bytes = shots.call_method1("astype", (u8_type,))?;
+    let same = bytes.call_method1("__eq__", (shots,))?;
+    if !same.call_method0("all")?.is_truthy()? {
+        return Err(err(
+            "bit-packed shots must be bytes: integers from 0 to 255",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Shots with an entry per detector, packed to a bit per detector.
 fn pack_bits<'py>(shots: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = [("bitorder", "little")].into_py_dict(shots.py())?;
@@ -99,95 +122,103 @@ fn ones(packed: &[u8], bits: usize, out: &mut Vec<usize>) {
 }
 
 /// Minimum-weight perfect matching: PyMatching 2's sparse blossom, the same predictions.
-#[pyclass(module = "rust_matching")]
+///
+/// Decoding runs without the GIL, so another thread may call the same object meanwhile: it
+/// waits for the lock, as it would wait for the GIL in PyMatching. Arguments are read before
+/// locking, since reading them can run any Python code, this object's methods too.
+#[pyclass(module = "rust_matching", frozen)]
 struct Matching {
-    inner: rust_matching::Matching,
+    inner: Mutex<rust_matching::Matching>,
+}
+
+impl From<rust_matching::Matching> for Matching {
+    fn from(m: rust_matching::Matching) -> Matching {
+        Matching {
+            inner: Mutex::new(m),
+        }
+    }
 }
 
 impl Matching {
-    fn dense_width(&self) -> PyResult<usize> {
-        let n = self.inner.num_observables();
-        if n > MAX_PACKED_OBSERVABLES {
-            return Err(err(format!(
-                "observable {} is too large for a dense prediction array",
-                n - 1
-            )));
-        }
-        Ok(n)
-    }
-
-    /// Detection events of one syndrome, in the shapes PyMatching takes: an entry per
-    /// detector (boundary nodes may follow), or a (checks, repetitions) array.
-    fn syndrome_events(&self, syndrome: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        let arr = as_u8(syndrome)?;
-        let (detectors, nodes) = (self.inner.num_detectors(), self.inner.num_nodes());
-        if let Ok(row) = arr.extract::<PyReadonlyArray1<'_, u8>>() {
-            let row = row.as_array();
-            if (detectors..=nodes).contains(&row.len()) {
-                return Ok(events_of(row.iter().copied()));
-            }
-        } else if let Ok(rows) = arr.extract::<PyReadonlyArray2<'_, u8>>() {
-            let rows = rows.as_array();
-            if rows.len() == detectors {
-                // Repetition after repetition.
-                return Ok(events_of(rows.t().iter().copied()));
-            }
-        }
-        Err(err(format!(
-            "The shape {} of the syndrome is not valid for {detectors} detectors.",
-            arr.getattr("shape")?.str()?
-        )))
+    /// The graph and its decoder, once no other thread uses them.
+    fn lock<'a>(&'a self, py: Python<'_>) -> MutexGuard<'a, rust_matching::Matching> {
+        self.inner.lock_py_attached(py).unwrap()
     }
 
     fn matched_pairs(
-        &mut self,
+        &self,
         py: Python<'_>,
         syndrome: &Bound<'_, PyAny>,
         correlated: bool,
         strength: f64,
     ) -> PyResult<Vec<(usize, Option<usize>)>> {
-        self.set_strength(correlated, strength)?;
-        let events = self.syndrome_events(syndrome)?;
+        let syndrome = as_u8(syndrome)?;
+        let m = &mut *self.lock(py);
+        set_strength(m, correlated, strength)?;
+        let events = syndrome_events(m, &syndrome)?;
         py.detach(|| {
             if correlated {
-                self.inner.decode_to_matched_pairs_correlated(&events)
+                m.decode_to_matched_pairs_correlated(&events)
             } else {
-                self.inner.decode_to_matched_pairs(&events)
+                m.decode_to_matched_pairs(&events)
             }
         })
         .map_err(err)
     }
+}
 
-    /// Correlated decoding only, as in PyMatching: other calls ignore the strength.
-    fn set_strength(&mut self, correlated: bool, strength: f64) -> PyResult<()> {
-        if correlated {
-            self.inner.set_reweighting_strength(strength).map_err(err)?;
-        }
-        Ok(())
+/// The length of a prediction array.
+fn dense_width(m: &rust_matching::Matching) -> PyResult<usize> {
+    let n = m.num_observables();
+    if n > MAX_PACKED_OBSERVABLES {
+        return Err(err(format!(
+            "observable {} is too large for a dense prediction array",
+            n - 1
+        )));
     }
+    Ok(n)
+}
 
-    /// One shot: predicted observables as indices, and the weight.
-    fn decode_events(
-        &mut self,
-        events: &[usize],
-        correlated: bool,
-    ) -> Result<(Vec<usize>, f64), rust_matching::Error> {
-        let m = &mut self.inner;
-        if m.num_observables() <= 64 {
-            let (mask, w) = if correlated {
-                m.decode_correlated_with_weight(events)?
-            } else {
-                m.decode_with_weight(events)?
-            };
-            let mut obs = Vec::new();
-            ones(&mask.to_le_bytes(), 64, &mut obs);
-            return Ok((obs, w));
+/// Detection events of one syndrome (from `as_u8`), in the shapes PyMatching takes: an entry
+/// per detector (boundary nodes may follow), or a (checks, repetitions) array.
+fn syndrome_events(m: &rust_matching::Matching, arr: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    let (detectors, nodes) = (m.num_detectors(), m.num_nodes());
+    if let Ok(row) = arr.extract::<PyReadonlyArray1<'_, u8>>() {
+        let row = row.as_array();
+        if (detectors..=nodes).contains(&row.len()) {
+            return Ok(events_of(row.iter().copied()));
         }
-        if correlated {
-            m.decode_to_observables_correlated_with_weight(events)
-        } else {
-            m.decode_to_observables_with_weight(events)
+    } else if let Ok(rows) = arr.extract::<PyReadonlyArray2<'_, u8>>() {
+        let rows = rows.as_array();
+        if rows.len() == detectors {
+            // Repetition after repetition.
+            return Ok(events_of(rows.t().iter().copied()));
         }
+    }
+    Err(err(format!(
+        "The shape {} of the syndrome is not valid for {detectors} detectors.",
+        arr.getattr("shape")?.str()?
+    )))
+}
+
+/// Correlated decoding only, as in PyMatching: other calls ignore the strength.
+fn set_strength(m: &mut rust_matching::Matching, correlated: bool, strength: f64) -> PyResult<()> {
+    if correlated {
+        m.set_reweighting_strength(strength).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// One shot: predicted observables as indices, and the weight.
+fn decode_events(
+    m: &mut rust_matching::Matching,
+    events: &[usize],
+    correlated: bool,
+) -> Result<(Vec<usize>, f64), rust_matching::Error> {
+    if correlated {
+        m.decode_to_observables_correlated_with_weight(events)
+    } else {
+        m.decode_to_observables_with_weight(events)
     }
 }
 
@@ -216,9 +247,7 @@ impl Matching {
         use_virtual_boundary_node: bool,
     ) -> PyResult<Matching> {
         let Some(graph) = graph else {
-            return Ok(Matching {
-                inner: rust_matching::Matching::new(),
-            });
+            return Ok(rust_matching::Matching::new().into());
         };
         if graph.hasattr("detector_error_model")? {
             return Matching::from_stim_circuit(py, graph, enable_correlations);
@@ -307,8 +336,12 @@ impl Matching {
                      index is {MAX_NODE_INDEX}"
                 ))
             })?;
-        if (n as u128) * (repetitions as u128) > MAX_LOAD_STEPS as u128 {
-            return Err(err(format!("more than {MAX_LOAD_STEPS} columns to add")));
+        // One per column and per observable it flips, as `MAX_LOAD_STEPS` counts errors.
+        let steps: usize = faults.iter().map(|f| 1 + f.len()).sum();
+        if (steps as u128) * (repetitions as u128) > MAX_LOAD_STEPS as u128 {
+            return Err(err(format!(
+                "more than {MAX_LOAD_STEPS} columns to add, counting the observables they flip"
+            )));
         }
         let known = |p: f64| (p >= 0.0 || p.is_nan()).then_some(p); // -1: not given
         let mut m = rust_matching::Matching::new();
@@ -356,7 +389,7 @@ impl Matching {
         if has_boundary {
             m.set_boundary_nodes(&[detectors]);
         }
-        Ok(Matching { inner: m })
+        Ok(m.into())
     }
 
     /// The graph of a detector error model (a `stim.DetectorErrorModel` or its text), as
@@ -426,19 +459,21 @@ impl Matching {
 
     /// Pickling, and with it `copy.deepcopy` and sending a graph to another process.
     fn __getstate__<'py>(&self, py: Python<'py>) -> Bound<'py, pyo3::types::PyBytes> {
-        pyo3::types::PyBytes::new(py, &self.inner.to_bytes())
+        pyo3::types::PyBytes::new(py, &self.lock(py).to_bytes())
     }
 
-    fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = rust_matching::Matching::from_bytes(state).map_err(err)?;
+    fn __setstate__(&self, py: Python<'_>, state: &[u8]) -> PyResult<()> {
+        *self.lock(py) = rust_matching::Matching::from_bytes(state).map_err(err)?;
         Ok(())
     }
 
     /// Adds the edge (node1, node2), flipping the observables `fault_ids`.
     #[pyo3(signature = (node1, node2, fault_ids = None, weight = 1.0, error_probability = None,
         *, merge_strategy = "disallow"))]
+    #[allow(clippy::too_many_arguments)] // PyMatching's signature
     fn add_edge(
-        &mut self,
+        &self,
+        py: Python<'_>,
         node1: usize,
         node2: usize,
         fault_ids: Option<&Bound<'_, PyAny>>,
@@ -449,7 +484,7 @@ impl Matching {
         let ids = self::fault_ids(fault_ids)?;
         let p = error_probability.filter(|&p| p >= 0.0);
         let s = self::merge_strategy(merge_strategy)?;
-        self.inner
+        self.lock(py)
             .add_edge(node1, node2, &ids, weight, p, s)
             .map_err(err)
     }
@@ -458,7 +493,8 @@ impl Matching {
     #[pyo3(signature = (node, fault_ids = None, weight = 1.0, error_probability = None,
         *, merge_strategy = "disallow"))]
     fn add_boundary_edge(
-        &mut self,
+        &self,
+        py: Python<'_>,
         node: usize,
         fault_ids: Option<&Bound<'_, PyAny>>,
         weight: f64,
@@ -468,48 +504,54 @@ impl Matching {
         let ids = self::fault_ids(fault_ids)?;
         let p = error_probability.filter(|&p| p >= 0.0);
         let s = self::merge_strategy(merge_strategy)?;
-        self.inner
+        self.lock(py)
             .add_boundary_edge(node, &ids, weight, p, s)
             .map_err(err)
     }
 
     /// Marks nodes as boundary nodes.
-    fn set_boundary_nodes(&mut self, nodes: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn set_boundary_nodes(&self, py: Python<'_>, nodes: &Bound<'_, PyAny>) -> PyResult<()> {
         let nodes: Vec<usize> = nodes
             .try_iter()?
             .map(|n| n?.extract::<usize>())
             .collect::<PyResult<_>>()?;
-        self.inner.set_boundary_nodes(&nodes);
+        if let Some(n) = nodes.iter().find(|&&n| n > MAX_NODE_INDEX) {
+            return Err(err(format!(
+                "Boundary node {n} is past the largest supported index {MAX_NODE_INDEX}."
+            )));
+        }
+        self.lock(py).set_boundary_nodes(&nodes);
         Ok(())
     }
 
     /// Nodes that are not boundary nodes.
     #[getter]
-    fn num_detectors(&self) -> usize {
-        self.inner.num_detectors()
+    fn num_detectors(&self, py: Python<'_>) -> usize {
+        self.lock(py).num_detectors()
     }
     /// Nodes, boundary nodes included.
     #[getter]
-    fn num_nodes(&self) -> usize {
-        self.inner.num_nodes()
+    fn num_nodes(&self, py: Python<'_>) -> usize {
+        self.lock(py).num_nodes()
     }
     /// Observables: one past the largest used.
     #[getter]
-    fn num_fault_ids(&self) -> usize {
-        self.inner.num_observables()
+    fn num_fault_ids(&self, py: Python<'_>) -> usize {
+        self.lock(py).num_observables()
     }
     /// Edges, boundary edges included.
     #[getter]
-    fn num_edges(&self) -> usize {
-        self.inner.num_edges()
+    fn num_edges(&self, py: Python<'_>) -> usize {
+        self.lock(py).num_edges()
     }
 
-    fn __repr__(&self) -> String {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let m = self.lock(py);
         format!(
             "<rust_matching.Matching object with {} detectors, {} boundary nodes, and {} edges>",
-            self.inner.num_detectors(),
-            self.inner.num_nodes() - self.inner.num_detectors(),
-            self.inner.num_edges()
+            m.num_detectors(),
+            m.num_nodes() - m.num_detectors(),
+            m.num_edges()
         )
     }
 
@@ -521,18 +563,20 @@ impl Matching {
     #[pyo3(signature = (syndrome, *, return_weight = false, enable_correlations = false,
         reweighting_strength = 1.0))]
     fn decode<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
         return_weight: bool,
         enable_correlations: bool,
         reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.set_strength(enable_correlations, reweighting_strength)?;
-        let width = self.dense_width()?;
-        let events = self.syndrome_events(syndrome)?;
+        let syndrome = as_u8(syndrome)?;
+        let m = &mut *self.lock(py);
+        set_strength(m, enable_correlations, reweighting_strength)?;
+        let width = dense_width(m)?;
+        let events = syndrome_events(m, &syndrome)?;
         let (obs, w) = py
-            .detach(|| self.decode_events(&events, enable_correlations))
+            .detach(|| decode_events(m, &events, enable_correlations))
             .map_err(err)?;
         let mut bits = vec![0u8; width];
         obs.iter().for_each(|&k| bits[k] = 1);
@@ -552,7 +596,7 @@ impl Matching {
         bit_packed_predictions = false, enable_correlations = false, reweighting_strength = 1.0))]
     #[allow(clippy::too_many_arguments)] // PyMatching's signature
     fn decode_batch<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         shots: &Bound<'py, PyAny>,
         return_weights: bool,
@@ -561,21 +605,26 @@ impl Matching {
         enable_correlations: bool,
         reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.set_strength(enable_correlations, reweighting_strength)?;
-        let width = self.dense_width()?;
         let shots = py.import("numpy")?.call_method1("asarray", (shots,))?;
         let (num_shots, cols): (usize, usize) = shots
             .getattr("shape")?
             .extract()
             .map_err(|_| err("expected a 2D array of shots"))?;
-        let nodes = self.inner.num_nodes();
-        let (arr, bits) = if !bit_packed_shots {
-            (pack_bits(&shots)?, cols)
-        } else if cols == nodes.div_ceil(8) {
-            // Bits past the graph's nodes in a shot's last byte are padding.
-            (as_u8(&shots)?, nodes)
+        let arr = if bit_packed_shots {
+            packed_bytes(&shots)?
         } else {
-            (as_u8(&shots)?, cols * 8)
+            pack_bits(&shots)?
+        };
+        let m = &mut *self.lock(py);
+        set_strength(m, enable_correlations, reweighting_strength)?;
+        let width = dense_width(m)?;
+        let nodes = m.num_nodes();
+        let bits = if !bit_packed_shots {
+            cols
+        } else if cols == nodes.div_ceil(8) {
+            nodes // bits past the graph's nodes in a shot's last byte are padding
+        } else {
+            cols * 8
         };
         let rows: PyReadonlyArray2<'_, u8> = arr.extract()?;
         let data = rows.as_array();
@@ -600,9 +649,9 @@ impl Matching {
         let packed: Vec<u8> = if !return_weights && !data.is_empty() {
             py.detach(|| {
                 if enable_correlations {
-                    self.inner.decode_batch_correlated(data, bits)
+                    m.decode_batch_correlated(data, bits)
                 } else {
-                    self.inner.decode_batch(data, bits)
+                    m.decode_batch(data, bits)
                 }
             })
             .map_err(err)?
@@ -613,7 +662,7 @@ impl Matching {
             py.detach(|| -> Result<(), rust_matching::Error> {
                 for s in 0..num_shots {
                     ones(&data[s * stride..(s + 1) * stride], bits, &mut events);
-                    let (obs, w) = self.decode_events(&events, enable_correlations)?;
+                    let (obs, w) = decode_events(m, &events, enable_correlations)?;
                     for k in obs {
                         out[s * packed_width + k / 8] |= 1 << (k % 8);
                     }
@@ -649,20 +698,22 @@ impl Matching {
     /// boundary, in PyMatching's order.
     #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_edges_array<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
         enable_correlations: bool,
         reweighting_strength: f64,
     ) -> PyResult<Bound<'py, PyArray2<i64>>> {
-        self.set_strength(enable_correlations, reweighting_strength)?;
-        let events = self.syndrome_events(syndrome)?;
+        let syndrome = as_u8(syndrome)?;
+        let m = &mut *self.lock(py);
+        set_strength(m, enable_correlations, reweighting_strength)?;
+        let events = syndrome_events(m, &syndrome)?;
         let edges = py
             .detach(|| {
                 if enable_correlations {
-                    self.inner.decode_to_edges_correlated(&events)
+                    m.decode_to_edges_correlated(&events)
                 } else {
-                    self.inner.decode_to_edges(&events)
+                    m.decode_to_edges(&events)
                 }
             })
             .map_err(err)?;
@@ -673,7 +724,7 @@ impl Matching {
     /// boundary, in PyMatching's order. Not for graphs with negative weights.
     #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_matched_dets_array<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         syndrome: &Bound<'py, PyAny>,
         enable_correlations: bool,
@@ -687,7 +738,7 @@ impl Matching {
     /// or to None for the boundary.
     #[pyo3(signature = (syndrome, *, enable_correlations = false, reweighting_strength = 1.0))]
     fn decode_to_matched_dets_dict(
-        &mut self,
+        &self,
         py: Python<'_>,
         syndrome: &Bound<'_, PyAny>,
         enable_correlations: bool,
@@ -704,7 +755,7 @@ impl Matching {
     /// The edges as (node1, node2 or None, data) tuples, data a dict with the weight,
     /// error probability (-1 if unknown) and fault ids, as PyMatching's `edges()`.
     fn edges<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        self.inner
+        self.lock(py)
             .edges()
             .map(|(u, v, e)| {
                 let data = pyo3::types::PyDict::new(py);
@@ -825,7 +876,7 @@ fn load(text: &str, correlations: bool) -> PyResult<Matching> {
     }
     .map_err(err)?;
     inner.prepare().map_err(err)?;
-    Ok(Matching { inner })
+    Ok(inner.into())
 }
 
 #[pymodule]

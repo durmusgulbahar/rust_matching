@@ -72,6 +72,15 @@ fn bad_edges_are_refused() {
         m.add_edge(0, 1, &[], 1.0, None, MergeStrategy::Disallow)?;
         m.add_edge(1, 0, &[], 1.0, None, MergeStrategy::Disallow)
     });
+    expect(
+        "parallel boundary edge",
+        "Edge (3, boundary) already exists",
+        || {
+            let mut m = Matching::new();
+            m.add_boundary_edge(3, &[], 1.0, None, MergeStrategy::Disallow)?;
+            m.add_boundary_edge(3, &[], 1.0, None, MergeStrategy::Disallow)
+        },
+    );
     // A refused edge leaves the graph as it was.
     let mut m = Matching::new();
     m.add_edge(0, 1, &[0], 1.0, None, MergeStrategy::Disallow)

@@ -1,6 +1,7 @@
 """rust_matching's Python package against PyMatching 2.4: the same predictions, edges and
 errors, through every input and output form, and as a sinter decoder."""
 
+import concurrent.futures
 import copy
 import multiprocessing
 import pickle
@@ -277,6 +278,97 @@ def test_padding_of_packed_shots_is_ignored():
     assert m.decode_batch(shots, bit_packed_shots=True).tolist() == want
     got, weights = m.decode_batch(shots, bit_packed_shots=True, return_weights=True)
     assert got.tolist() == want and len(weights) == 2
+
+
+@pytest.mark.parametrize("weights", [False, True])
+def test_packed_shots_are_bytes_in_every_dtype(weights):
+    """A packed byte holds eight detectors, whatever the type of the array."""
+    m = rust_matching.Matching(np.eye(16, dtype=np.uint8))
+    shots = np.array([[3, 0], [0, 255], [129, 64]], dtype=np.uint8)
+    want = np.unpackbits(shots, axis=1, bitorder="little")
+
+    def decode(x):
+        got = m.decode_batch(x, bit_packed_shots=True, return_weights=weights)
+        return got[0] if weights else got
+
+    forms = [shots, shots.tolist(), np.asfortranarray(shots)]
+    forms += [shots.astype(t) for t in (np.int16, np.uint16, np.int64, float, object)]
+    for form in forms:
+        np.testing.assert_array_equal(decode(form), want, err_msg=str(np.asarray(form).dtype))
+    assert decode(np.array([[True, False]])).tolist() == [[1] + [0] * 15]  # the byte 1
+    for bad in (256, 259, -1, -253, 2**40, 0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="0 to 255"), np.errstate(invalid="ignore"):
+            decode(np.array([[3, bad]]))
+
+
+def test_boundary_nodes_past_the_limit_are_refused():
+    m = rust_matching.Matching([[1, 1, 0], [0, 1, 1]])
+    for bad in (1 << 24, 1 << 40, (1 << 64) - 1):
+        with pytest.raises(ValueError, match="largest supported index"):
+            m.set_boundary_nodes({0, bad})
+        assert (m.num_nodes, m.num_detectors) == (3, 2)  # as before
+    m.set_boundary_nodes({(1 << 24) - 1})
+    assert m.num_nodes == 1 << 24
+
+
+def test_long_columns_are_counted():
+    """One column flipping 100,000 observables, repeated: 100 KB in, 13 TB out."""
+    faults = np.ones((100_000, 1), dtype=np.uint8)
+    h = np.ones((1, 1), dtype=np.uint8)
+    with pytest.raises(ValueError, match="to add"):
+        rust_matching.Matching(h, faults_matrix=faults, repetitions=16_000_000)
+    assert rust_matching.Matching(h, faults_matrix=faults, repetitions=2).num_fault_ids == 100_000
+
+
+def test_one_matching_in_many_threads():
+    """As with PyMatching, whose calls hold the GIL: threads wait for each other, and
+    settings of one call do not reach another."""
+    c = circuit("surface_code:rotated_memory_x", 7, 0.01)
+    dem = c.detector_error_model(decompose_errors=True)
+    dets, _ = sample(c, 1500)
+    calls = [dict(), dict(enable_correlations=True),
+             dict(enable_correlations=True, reweighting_strength=0.3)]
+    work = [(name, kw) for kw in calls for name in ("batch", "weights", "one", "edges")]
+
+    def run(m, name, kw):
+        if name == "batch":
+            return m.decode_batch(dets, **kw).tolist()
+        if name == "weights":
+            return m.decode_batch(dets, return_weights=True, **kw)[1].tolist()
+        if name == "one":
+            return [m.decode(shot, return_weight=True, **kw)[1] for shot in dets[:300]]
+        return [m.decode_to_edges_array(shot, **kw).tolist() for shot in dets[:300]]
+
+    def new():
+        return rust_matching.Matching.from_detector_error_model(dem, enable_correlations=True)
+
+    want = [run(new(), *w) for w in work]
+    assert want[5] != want[9]  # the strength matters here
+    shared = new()
+    with concurrent.futures.ThreadPoolExecutor(len(work)) as pool:
+        got = [pool.submit(run, shared, *w) for w in work * 3]
+        counts = [pool.submit(lambda: (shared.num_edges, len(shared.edges()), repr(shared)))
+                  for _ in range(20)]
+        assert [f.result() for f in got] == want * 3
+        assert len({f.result() for f in counts}) == 1
+
+
+def test_shots_may_use_the_same_matching():
+    """Arrays are read before the graph is locked: this must not wait for itself."""
+    m = rust_matching.Matching(np.eye(3, dtype=np.uint8))
+
+    class Shots:
+        def __init__(self, x):
+            self.x = np.array(x)
+
+        def __array__(self, dtype=None, copy=None):
+            assert m.decode([0, 1, 0]).tolist() == [0, 1, 0]
+            return self.x
+
+    assert m.decode(Shots([1, 0, 0])).tolist() == [1, 0, 0]
+    assert m.decode_batch(Shots([[1, 0, 0]])).tolist() == [[1, 0, 0]]
+    assert m.decode_to_edges_array(Shots([1, 0, 0])).tolist() == [[0, -1]]
+    assert m.decode_to_matched_dets_array(Shots([1, 0, 0])).tolist() == [[0, -1]]
 
 
 def test_nonzero_entries_are_events_in_every_dtype():

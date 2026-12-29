@@ -3,6 +3,23 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 crate follows [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Python: `decode_batch(..., bit_packed_shots=True)` gave wrong predictions, without an
+  error, for packed shots that were not a `uint8` array (a list, or `int64`): each byte
+  counted as one detection event. Bytes in any type are now read as such, and numbers other
+  than 0 to 255 are an error.
+- Python: threads can share a `Matching`. A call during another thread's decoding failed
+  with "Already borrowed"; now it waits, as in PyMatching.
+- Loading a model counts the targets of its errors in `MAX_LOAD_STEPS`, and
+  `from_check_matrix` the observables of its columns. A few KB with a long error in a large
+  `repeat` block could take hours or exhaust the memory.
+- Python: `set_boundary_nodes` refuses an index past the limit at once, not at the next
+  decode.
+- The error for a parallel boundary edge says `(3, boundary)`, not
+  `(3, 18446744073709551615)`.
+
 ## [0.1.0] - 2026-12-29
 
 First release: a Rust port of PyMatching 2.4's sparse blossom decoder.

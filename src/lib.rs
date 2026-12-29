@@ -64,11 +64,11 @@ pub const MAX_BLOCK_DEPTH: usize = 256;
 /// themselves take more.
 pub const MAX_BATCH_OUTPUT: usize = 1 << 30;
 
-/// The most steps loading a detector error model may take: one per instruction with
-/// `repeat` blocks expanded, plus one per iteration of each block, even an empty one.
-/// 2^30 is about 100 times a distance-25 memory experiment of 1000 rounds. Loading takes
-/// some 10^7 to 10^8 steps a second, so a model above the limit is refused rather than
-/// loaded for minutes.
+/// The most steps loading a detector error model may take: one per instruction and one per
+/// target of an error, with `repeat` blocks expanded, plus one per iteration of each block,
+/// even an empty one. 2^30 is about 14 times a distance-25 memory experiment of 1000
+/// rounds, which reaches [`MAX_EDGES`] before. A model above the limit is refused rather
+/// than loaded for minutes.
 pub const MAX_LOAD_STEPS: u64 = 1 << 30;
 
 /// The most observables [`Matching::decode_batch`] packs into its predictions.
@@ -137,6 +137,14 @@ pub fn merge_weights(a: f64, b: f64) -> f64 {
 
 fn valid_probability(p: f64) -> bool {
     (0.0..=1.0).contains(&p)
+}
+
+fn edge_name(u: usize, v: usize) -> String {
+    if v == BOUNDARY {
+        format!("({u}, boundary)")
+    } else {
+        format!("({u}, {v})")
+    }
 }
 
 fn edge_data(e: &UserEdge) -> EdgeData<'_> {
@@ -323,7 +331,8 @@ impl Matching {
     }
 
     /// Marks nodes as boundary nodes: detection events on them are ignored, and edges
-    /// to them become boundary edges.
+    /// to them become boundary edges. An index past [`MAX_NODE_INDEX`] is an error when the
+    /// decoder is built: in [`Matching::prepare`], or the next decode.
     pub fn set_boundary_nodes(&mut self, nodes: &[usize]) {
         let g = Arc::make_mut(&mut self.graph);
         g.boundary = nodes.iter().copied().collect();
@@ -883,7 +892,13 @@ impl Matching {
             } else {
                 self.decode_with_weight(events)?
             };
-            return Ok(((0..64).filter(|k| m >> k & 1 == 1).collect(), weight));
+            let mut observables = Vec::new();
+            let mut rest = m;
+            while rest != 0 {
+                observables.push(rest.trailing_zeros() as usize);
+                rest &= rest - 1;
+            }
+            return Ok((observables, weight));
         }
         self.solver()?;
         let s = self.solver.as_mut().unwrap();
@@ -1123,13 +1138,7 @@ impl Graph {
         probability: Option<f64>,
         merge: MergeStrategy,
     ) -> Result<(), Error> {
-        let name = || {
-            if v == BOUNDARY {
-                format!("({u}, boundary)")
-            } else {
-                format!("({u}, {v})")
-            }
-        };
+        let name = || edge_name(u, v);
         if u > MAX_NODE_INDEX || (v != BOUNDARY && v > MAX_NODE_INDEX) {
             return Err(Error::model(format!(
                 "Edge {} has a node past the largest supported index {MAX_NODE_INDEX}.",
@@ -1139,7 +1148,7 @@ impl Graph {
         if weight.is_nan() {
             return Err(Error::model(format!("Edge {} has weight NaN.", name())));
         }
-        if probability.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        if probability.is_some_and(|p| !valid_probability(p)) {
             return Err(Error::model(format!(
                 "Edge {} has error probability {}, not between 0 and 1.",
                 name(),
@@ -1182,9 +1191,9 @@ impl Graph {
         let e = &mut self.edges[i];
         match merge {
             MergeStrategy::Disallow => Err(Error::model(format!(
-                "Edge ({}, {}) already exists in the graph. Parallel edges not permitted with the \
+                "Edge {} already exists in the graph. Parallel edges not permitted with the \
                  provided `disallow` `merge_strategy`. Please provide a different `merge_strategy`.",
-                e.u, e.v
+                edge_name(e.u, e.v)
             ))),
             MergeStrategy::KeepOriginal => Ok(()),
             MergeStrategy::SmallestWeight if weight >= e.weight => Ok(()),
@@ -1200,7 +1209,7 @@ impl Graph {
             MergeStrategy::Independent => {
                 e.weight = merge_weights(weight, e.weight);
                 e.probability = if valid_probability(e.probability) && valid_probability(p) {
-                    p * (1.0 - e.probability) + e.probability * (1.0 - p)
+                    bernoulli_xor(p, e.probability)
                 } else {
                     -1.0
                 };
@@ -1219,8 +1228,8 @@ impl Graph {
 /// What loading a model takes, found without expanding its `repeat` blocks (saturating).
 #[derive(Default)]
 struct Size {
-    /// One per instruction, and one per iteration of a block on top of its body, so that
-    /// empty or nested blocks still cost their iterations.
+    /// One per instruction and per target of an error, and one per iteration of a block on
+    /// top of its body, so that empty or nested blocks still cost their iterations.
     steps: u128,
     /// Pairs of parts of one error, repeated ones too.
     pairs: u128,
@@ -1241,6 +1250,7 @@ impl Size {
             s.steps = s.steps.saturating_add(1);
             match inst {
                 DemInstruction::Error { targets, .. } => {
+                    s.steps = s.steps.saturating_add(targets.len() as u128);
                     let parts = 1 + targets.iter().filter(|&&t| t == SEPARATOR).count() as u128;
                     s.pairs = s.pairs.saturating_add(parts * parts);
                     // Observables and separators have the top bit set.
@@ -1375,7 +1385,7 @@ impl DemLoader {
     }
 
     fn error(&mut self, p: f64, targets: &[u64]) -> Result<(), Error> {
-        if !(0.0..=1.0).contains(&p) {
+        if !valid_probability(p) {
             return Err(Error::model(format!(
                 "Error probability {p} is not between 0 and 1."
             )));

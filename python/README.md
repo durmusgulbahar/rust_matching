@@ -86,6 +86,9 @@ m.decode([1, 0])                          # array([1, 0, 0]): column 0 explains 
 m.decode_to_matched_dets_array([1, 1])    # array([[0, 1]]): the two events are matched
 ```
 
+Threads may share a `Matching`: their calls wait for each other. To decode in parallel, give
+each thread its own copy (`copy.deepcopy`); decoding releases the GIL.
+
 Not in PyMatching 2.4: a `Matching` can be pickled (and copied with `copy.deepcopy`), so it
 can be sent to other processes, and `decode_to_matched_dets_array` and
 `decode_to_matched_dets_dict` take `enable_correlations` too.

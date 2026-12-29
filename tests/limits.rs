@@ -48,13 +48,62 @@ fn large_node_indices_are_refused() {
     assert_eq!(m.decode(&[1_000_000]).unwrap(), 1);
 }
 
-/// The review's model of 357,913,941 edges: refused without expanding it.
+/// The targets of an error cost time and memory too: a few KB of text could ask for hours
+/// (repeated targets) or 270 GB (2,000 observables on each of 2^24 edges).
 #[test]
-fn a_chain_of_edges_is_refused_at_once() {
-    let d = dem("repeat 357913941 {\nshift_detectors 1\nerror(0.1) D0 D1\n}");
-    refused("chain", "largest supported index", 1.0, || {
+fn long_errors_are_counted_by_their_targets() {
+    let observables: Vec<String> = (0..2000).map(|k| format!("L{k}")).collect();
+    let texts = [
+        format!(
+            "repeat 500000000 {{\nerror(0.1) D0{}\n}}",
+            " L0".repeat(10_000)
+        ),
+        format!(
+            "repeat 16000000 {{\nerror(0.1) D0 {}\nshift_detectors 1\n}}",
+            observables.join(" ")
+        ),
+    ];
+    for text in &texts {
+        let d = dem(text);
+        refused("long errors", "steps to load", 1.0, || {
+            Matching::from_dem(&d)
+        });
+        refused("long errors", "steps to load", 1.0, || {
+            Matching::from_dem_with_correlations(&d)
+        });
+    }
+    // The same errors a few times are fine.
+    let d = dem(&texts[1].replace("16000000", "10"));
+    let mut m = Matching::from_dem(&d).unwrap();
+    assert_eq!(m.decode_to_observables(&[9]).unwrap().len(), 2000);
+}
+
+/// What the message counts: an instruction, each of its targets, an iteration.
+#[test]
+fn the_steps_of_a_model() {
+    let n = 1u64 << 30;
+    let d = dem(&format!(
+        "error(0.1) D0 D1 ^ D2 L0\nrepeat {n} {{\nerror(0.1) D0 L0\ndetector D1\n}}"
+    ));
+    let steps = (1 + 5) + 1 + n * (1 + (1 + 2) + 1);
+    refused("steps", &format!("takes {steps} steps"), 1.0, || {
         Matching::from_dem(&d)
     });
+}
+
+/// The review's model of 357,913,941 edges, and the longest such chain (5 steps an edge)
+/// within the steps: refused without expanding them.
+#[test]
+fn a_chain_of_edges_is_refused_at_once() {
+    for (n, part) in [
+        (357_913_941, "steps to load"),
+        ((1 << 30) / 5, "largest supported index"),
+    ] {
+        let d = dem(&format!(
+            "repeat {n} {{\nshift_detectors 1\nerror(0.1) D0 D1\n}}"
+        ));
+        refused("chain", part, 1.0, || Matching::from_dem(&d));
+    }
 }
 
 #[test]

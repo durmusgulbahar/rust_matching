@@ -18,6 +18,7 @@ pub fn expanded_len(dem: &Dem) -> u128 {
             DemInstruction::Repeat { count, body, .. } => (*count as u128)
                 .saturating_mul(expanded_len(body).saturating_add(1))
                 .saturating_add(1),
+            DemInstruction::Error { targets, .. } => 1 + targets.len() as u128,
             _ => 1,
         })
         .fold(0, u128::saturating_add)

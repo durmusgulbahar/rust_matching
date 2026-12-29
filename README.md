@@ -135,9 +135,10 @@ Changes are in the [CHANGELOG](CHANGELOG.md).
 - **Nesting:** `repeat` blocks at most `MAX_BLOCK_DEPTH` (256) deep.
 - **Batches:** `decode_batch` returns at most `MAX_BATCH_OUTPUT` (2^30) bytes, or as many
   as the shots take. Split larger batches.
-- **Models** may take at most `MAX_LOAD_STEPS` (2^30) steps to load: one per
-  instruction with `repeat` blocks expanded, plus one per iteration of each block. That is about 100 times a distance-25 memory
-  experiment of 1000 rounds. `repeat` blocks are walked, not expanded in memory.
+- **Models** may take at most `MAX_LOAD_STEPS` (2^30) steps to load: one per instruction
+  and one per target of an error, with `repeat` blocks expanded, plus one per iteration of
+  each block. That is about 14 times a distance-25 memory experiment of 1000 rounds, which
+  reaches the limit on edges before. `repeat` blocks are walked, not expanded in memory.
 - **Time:** decoding is fast on QEC graphs, but sparse blossom can be slow on
   adversarial ones, in PyMatching too. Fuzzing found models whose errors have p > 0.5
   (so most edges are negative and flip the syndrome):
