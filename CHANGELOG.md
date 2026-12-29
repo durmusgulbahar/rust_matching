@@ -3,7 +3,7 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 crate follows [semantic versioning](https://semver.org/).
 
-## [0.1.0] - 2026-12-28
+## [0.1.0] - 2026-12-29
 
 First release: a Rust port of PyMatching 2.4's sparse blossom decoder.
 
