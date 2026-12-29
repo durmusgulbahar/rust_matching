@@ -1,8 +1,34 @@
 # rust_matching for Python
 
-Minimum-weight perfect matching (MWPM) decoder for quantum error correction: PyMatching 2's
-sparse blossom in Rust ([rust_matching](https://github.com/durmusgulbahar/rust_matching)), with the
-same predictions and a PyMatching-compatible `Matching` class.
+A fast minimum-weight perfect matching (MWPM) decoder for quantum error correction, with
+PyMatching's `Matching` API. It is written in Rust
+([rust_matching](https://github.com/durmusgulbahar/rust_matching)): a port of PyMatching 2's
+sparse blossom algorithm.
+
+## Performance
+
+**The same predictions as PyMatching 2.4, in 24% less time on average, up to 2.5× faster, with
+about half the memory.**
+
+| Compared with PyMatching 2.4 | Speed, average | Speed, best | Loading a model | Memory |
+|---|---|---|---|---|
+| Apple M3 | **1.27×** | 1.98× | 2.1× faster | 0.48× |
+| AMD Ryzen 5 7500F (Linux) | **1.27×** | 2.47× | 2.2× faster | 0.51× |
+| AMD EPYC 7763 (Linux) | **1.25×** | 1.91× | 2.2× faster | 0.51× |
+| ARM Neoverse-V3 (Linux) | **1.46×** | 2.48× | 2.7× faster | 0.54× |
+
+336 measurements on surface and repetition codes, plain and correlated, one thread, the same
+Stim shots for both. rust_matching was slower in 2 of them, by at most 3%. The gain is largest
+for large codes; memory is for models above 5 MB. [All
+measurements](https://github.com/durmusgulbahar/rust_matching#benchmarks).
+
+These are times of the decoder itself. Called from Python on the M3, `decode_batch` is 1.28× as
+fast as PyMatching's on bit-packed shots and 1.24× on arrays of `bool` (54 measurements each,
+faster in all of them), and `decode`, one shot at a time, 1.2 to 2.2×.
+
+## Install
+
+### Python
 
 ```bash
 pip install rust-matching
@@ -15,19 +41,29 @@ PyMatching ports by changing the import:
 from rust_matching import Matching  # was: from pymatching import Matching
 ```
 
+### Rust
+
+```bash
+cargo add rust_matching
+```
+
+## Example
+
 ```python
 import stim
 import rust_matching
 
 circuit = stim.Circuit.generated("surface_code:rotated_memory_x", distance=5, rounds=5,
-                                 after_clifford_depolarization=0.001)
+                                 after_clifford_depolarization=0.005)
 dem = circuit.detector_error_model(decompose_errors=True)
 shots, observables = circuit.compile_detector_sampler().sample(10_000, separate_observables=True)
 
 m = rust_matching.Matching.from_detector_error_model(dem)
 predictions = m.decode_batch(shots)
-print((predictions != observables).any(axis=1).mean())
+print((predictions != observables).any(axis=1).mean())  # logical error rate, about 0.005
 ```
+
+## What is supported
 
 Supported, as in PyMatching: `from_detector_error_model` (a `stim.DetectorErrorModel` or
 its text), `from_detector_error_model_file`, `from_stim_circuit`, `from_stim_circuit_file`, `from_check_matrix` (`weights`,
@@ -56,14 +92,6 @@ can be sent to other processes, and `decode_to_matched_dets_array` and
 
 Not there yet: NetworkX and rustworkx graphs, `draw`, `add_noise`, and queries of single
 edges (`edges()` lists them all). See the [changelog](https://github.com/durmusgulbahar/rust_matching/blob/main/CHANGELOG.md).
-
-## Speed
-
-Decoding time against PyMatching 2.4, one thread, plain and correlated, for surface and
-repetition codes (336 measurements on an Apple M3, two Linux x86-64 machines and one Linux
-ARM64 machine): 0.76 times on average, from 0.40 to 1.03. It was slower in 2 of them, by at
-most 3%. Predictions were identical in all of them.
-[Method and results](https://github.com/durmusgulbahar/rust_matching#performance).
 
 ## sinter
 

@@ -1,8 +1,59 @@
 # rust_matching
 
-Minimum-weight perfect matching decoder for quantum error correction, in pure Rust: a
-port of [PyMatching](https://github.com/oscarhiggott/PyMatching) 2's sparse blossom
-algorithm.
+A fast minimum-weight perfect matching (MWPM) decoder for quantum error correction, for
+Python and Rust. It is written in pure Rust: a port of
+[PyMatching](https://github.com/oscarhiggott/PyMatching) 2's sparse blossom algorithm.
+
+## Performance
+
+**The same predictions as PyMatching 2.4, in 24% less time on average, up to 2.5× faster, with
+about half the memory.**
+
+| Compared with PyMatching 2.4 | Speed, average | Speed, best | Loading a model | Memory |
+|---|---|---|---|---|
+| Apple M3 | **1.27×** | 1.98× | 2.1× faster | 0.48× |
+| AMD Ryzen 5 7500F (Linux) | **1.27×** | 2.47× | 2.2× faster | 0.51× |
+| AMD EPYC 7763 (Linux) | **1.25×** | 1.91× | 2.2× faster | 0.51× |
+| ARM Neoverse-V3 (Linux) | **1.46×** | 2.48× | 2.7× faster | 0.54× |
+
+336 measurements on surface and repetition codes, plain and correlated, one thread, the same
+Stim shots for both. rust_matching was slower in 2 of them, by at most 3%. The gain is largest
+for large codes; memory is for models above 5 MB. [All measurements](#benchmarks).
+
+## Install
+
+### Python
+
+```bash
+pip install rust-matching
+```
+
+Code written for PyMatching ports by changing the import:
+
+```python
+from rust_matching import Matching  # was: from pymatching import Matching
+
+m = Matching.from_detector_error_model(dem)  # a stim.DetectorErrorModel
+predictions = m.decode_batch(shots)
+```
+
+It has a decoder for sinter too: see the [Python README](python/README.md).
+
+### Rust
+
+```bash
+cargo add rust_matching
+```
+
+```rust
+use rust_matching::{Dem, Matching};
+
+let dem: Dem = std::fs::read_to_string("circuit.dem")?.parse()?;
+let mut m = Matching::from_dem(&dem)?;
+let observables = m.decode(&[3, 17, 18])?; // fired detectors -> predicted flips (bit k = L k)
+```
+
+## Features
 
 - **Bit-identical to PyMatching 2.4:** same predictions and weights on every shot.
   Weights are discretized as PyMatching does, so ties break the same way.
@@ -15,15 +66,6 @@ algorithm.
 - **No dependencies.** A decoder clones cheaply: the graph is shared, so one clone per
   thread scales across cores.
 
-```rust
-use rust_matching::{Dem, Matching};
-
-let dem: Dem = std::fs::read_to_string("circuit.dem")?.parse()?;
-let mut m = Matching::from_dem(&dem)?;
-let observables = m.decode(&[3, 17, 18])?; // fired detectors -> predicted flips (bit k = L k)
-```
-
-Install with `cargo add rust_matching`, or for [Python](#python) `pip install rust-matching`.
 Changes are in the [CHANGELOG](CHANGELOG.md).
 
 ## How it is tested
@@ -179,7 +221,7 @@ of plain matching's errors):
   Predictions and edges are still the same.
 - PyMatching's Linux x86-64 wheel matches rust_matching bit for bit.
 
-## Performance
+## Benchmarks
 `benches/detailed.py` compares the two on the same Stim shots, one thread each:
 - rotated surface code (d 5–25, p 0.0005–0.01), unrotated surface code, repetition code
   up to d = 401;
@@ -223,12 +265,6 @@ To reproduce:
   needs stim and pymatching). The "Benchmarks" workflow runs it on Linux.
 - `python benches/compare_pymatching.py`: a quick table.
 - `cargo bench`: Criterion benchmarks of decoding and loading.
-
-## Python
-
-[`python/`](python/README.md) holds Python bindings with PyMatching's `Matching` API and a
-decoder for sinter (`rust_matching.sinter_decoders()`). They are tested against PyMatching
-2.4. Install them with `pip install rust-matching`.
 
 ## Examples
 - `cargo run --release --example repetition_code`: a graph built edge by edge, sampled

@@ -5,9 +5,13 @@
 //! without the GIL.
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    IntoPyArray, PyArray2, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::IntoPyDict;
 use rust_matching::{
     Dem, MAX_BATCH_OUTPUT, MAX_LOAD_STEPS, MAX_NODE_INDEX, MAX_PACKED_OBSERVABLES, MergeStrategy,
 };
@@ -44,17 +48,32 @@ fn fault_ids(ids: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<usize>> {
     }
 }
 
-/// A 1D or 2D array of bool or integers as uint8, 1 where it is not zero (a cast would
-/// turn 256 into 0).
+/// An array of bool or numbers as uint8, not zero where the entry is not zero (a cast would
+/// turn 256 into 0). Arrays of bool and uint8 are not copied.
 fn as_u8<'py>(x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let np = x.py().import("numpy")?;
-    let arr = np.call_method1("asarray", (x,))?;
-    if arr.getattr("dtype")?.str()? == "uint8" {
-        Ok(arr)
+    let py = x.py();
+    let arr = PyModule::import(py, "numpy")?
+        .call_method1("asarray", (x,))?
+        .cast_into::<PyUntypedArray>()?;
+    let (u8_type, bool_type) = (numpy::dtype::<u8>(py), numpy::dtype::<bool>(py));
+    if arr.dtype().is_equiv_to(&u8_type) {
+        Ok(arr.into_any())
+    } else if arr.dtype().is_equiv_to(&bool_type) {
+        arr.call_method1("view", (u8_type,))
     } else {
         arr.call_method1("__ne__", (0,))?
-            .call_method1("astype", (np.getattr("uint8")?,))
+            .call_method1("view", (u8_type,))
     }
+}
+
+/// Shots with an entry per detector, packed to a bit per detector.
+fn pack_bits<'py>(shots: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = [("bitorder", "little")].into_py_dict(shots.py())?;
+    PyModule::import(shots.py(), "numpy")?.call_method(
+        "packbits",
+        (as_u8(shots)?, 1),
+        Some(&kwargs),
+    )
 }
 
 fn events_of(row: impl Iterator<Item = u8>) -> Vec<usize> {
@@ -62,6 +81,21 @@ fn events_of(row: impl Iterator<Item = u8>) -> Vec<usize> {
         .filter(|&(_, v)| v != 0)
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The positions of the bits that are 1, among the first `bits`.
+fn ones(packed: &[u8], bits: usize, out: &mut Vec<usize>) {
+    out.clear();
+    for (i, &byte) in packed.iter().enumerate() {
+        let mut b = byte;
+        while b != 0 {
+            let k = i * 8 + b.trailing_zeros() as usize;
+            if k < bits {
+                out.push(k);
+            }
+            b &= b - 1;
+        }
+    }
 }
 
 /// Minimum-weight perfect matching: PyMatching 2's sparse blossom, the same predictions.
@@ -145,7 +179,9 @@ impl Matching {
             } else {
                 m.decode_with_weight(events)?
             };
-            return Ok(((0..64).filter(|k| mask >> k & 1 == 1).collect(), w));
+            let mut obs = Vec::new();
+            ones(&mask.to_le_bytes(), 64, &mut obs);
+            return Ok((obs, w));
         }
         if correlated {
             m.decode_to_observables_correlated_with_weight(events)
@@ -527,12 +563,24 @@ impl Matching {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.set_strength(enable_correlations, reweighting_strength)?;
         let width = self.dense_width()?;
-        let arr = as_u8(shots)?;
-        let rows: PyReadonlyArray2<'_, u8> = arr
+        let shots = py.import("numpy")?.call_method1("asarray", (shots,))?;
+        let (num_shots, cols): (usize, usize) = shots
+            .getattr("shape")?
             .extract()
             .map_err(|_| err("expected a 2D array of shots"))?;
-        let view = rows.as_array();
-        let (num_shots, cols) = view.dim();
+        let nodes = self.inner.num_nodes();
+        let (arr, bits) = if !bit_packed_shots {
+            (pack_bits(&shots)?, cols)
+        } else if cols == nodes.div_ceil(8) {
+            // Bits past the graph's nodes in a shot's last byte are padding.
+            (as_u8(&shots)?, nodes)
+        } else {
+            (as_u8(&shots)?, cols * 8)
+        };
+        let rows: PyReadonlyArray2<'_, u8> = arr.extract()?;
+        let data = rows.as_array();
+        let data = data.as_standard_layout();
+        let data = data.as_slice().unwrap();
         let packed_width = width.div_ceil(8);
         let out_width = if bit_packed_predictions {
             packed_width
@@ -541,7 +589,7 @@ impl Matching {
         };
         if num_shots
             .checked_mul(out_width)
-            .is_none_or(|n| n > MAX_BATCH_OUTPUT.max(view.len()))
+            .is_none_or(|n| n > MAX_BATCH_OUTPUT.max(num_shots * cols))
         {
             return Err(err(format!(
                 "the predictions of {num_shots} shots, {out_width} bytes each, take too much \
@@ -549,38 +597,22 @@ impl Matching {
             )));
         }
         let mut weights = Vec::new();
-        let packed: Vec<u8> = if bit_packed_shots && !return_weights {
-            // Bits past the graph's nodes in a shot's last byte are padding.
-            let nodes = self.inner.num_nodes();
-            let bits = if cols == nodes.div_ceil(8) {
-                nodes
-            } else {
-                cols * 8
-            };
-            let data = view.as_standard_layout();
-            let data = data.as_slice().unwrap();
-            if num_shots == 0 {
-                Vec::new()
-            } else {
-                let c = enable_correlations;
-                py.detach(|| {
-                    if c {
-                        self.inner.decode_batch_correlated(data, bits)
-                    } else {
-                        self.inner.decode_batch(data, bits)
-                    }
-                })
-                .map_err(err)?
-            }
+        let packed: Vec<u8> = if !return_weights && !data.is_empty() {
+            py.detach(|| {
+                if enable_correlations {
+                    self.inner.decode_batch_correlated(data, bits)
+                } else {
+                    self.inner.decode_batch(data, bits)
+                }
+            })
+            .map_err(err)?
         } else {
             let mut out = vec![0u8; num_shots * packed_width];
+            let stride = bits.div_ceil(8);
+            let mut events = Vec::new();
             py.detach(|| -> Result<(), rust_matching::Error> {
-                for (s, row) in view.outer_iter().enumerate() {
-                    let events = if bit_packed_shots {
-                        events_of((0..cols * 8).map(|d| row[d / 8] >> (d % 8) & 1))
-                    } else {
-                        events_of(row.iter().copied())
-                    };
+                for s in 0..num_shots {
+                    ones(&data[s * stride..(s + 1) * stride], bits, &mut events);
                     let (obs, w) = self.decode_events(&events, enable_correlations)?;
                     for k in obs {
                         out[s * packed_width + k / 8] |= 1 << (k % 8);

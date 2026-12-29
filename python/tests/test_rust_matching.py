@@ -201,6 +201,84 @@ def test_sinter_collect_runs():
     assert all(s.shots >= 2000 and s.decoder == "rust_matching" for s in stats)
 
 
+@pytest.mark.parametrize("correlated", [False, True])
+def test_shots_in_every_type_and_layout(correlated):
+    """What users pass to `decode_batch`: the predictions and weights are PyMatching's."""
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_x", distance=5, rounds=4, after_clifford_depolarization=0.01)
+    dem = circuit.detector_error_model(decompose_errors=True)
+    shots = circuit.compile_detector_sampler(seed=9).sample(300)  # bool
+    theirs = pymatching.Matching.from_detector_error_model(dem, enable_correlations=correlated)
+    want, want_weights = theirs.decode_batch(
+        shots, return_weights=True, enable_correlations=correlated)
+    ours = rust_matching.Matching.from_detector_error_model(dem, enable_correlations=correlated)
+    wide = np.zeros((600, 2 * shots.shape[1]), dtype=np.uint8)
+    wide[::2, 1::2] = shots
+    forms = {
+        "bool": shots,
+        "uint8": shots.astype(np.uint8),
+        "uint8, not only 1": shots.astype(np.uint8) * 254,
+        "int64, a multiple of 256": shots.astype(np.int64) * 256,
+        "float": shots * 0.5,
+        "list": shots.tolist(),
+        "columns first": np.asfortranarray(shots),
+        "every second row and column": wide[::2, 1::2],
+        "backwards in memory": shots[::-1, ::-1].copy()[::-1, ::-1],
+    }
+    for name, form in forms.items():
+        got = ours.decode_batch(form, enable_correlations=correlated)
+        np.testing.assert_array_equal(got, want, err_msg=name)
+        got, weights = ours.decode_batch(form, return_weights=True, enable_correlations=correlated)
+        np.testing.assert_array_equal(got, want, err_msg=name)
+        np.testing.assert_allclose(weights, want_weights, rtol=1e-12, err_msg=name)
+        one_by_one = [ours.decode(shot, enable_correlations=correlated) for shot in form[:50]]
+        np.testing.assert_array_equal(one_by_one, want[:50], err_msg=name)
+
+
+def test_shots_of_other_widths():
+    """Boundary nodes may be left out or listed; an event on no node is an error."""
+    m = rust_matching.Matching()
+    for i in range(9):
+        m.add_edge(i, i + 1, fault_ids={i})
+    m.set_boundary_nodes({9})
+    for cols in (9, 10):
+        shots = np.zeros((2, cols), dtype=bool)
+        shots[1, 8] = True
+        for weights in (False, True):
+            got = m.decode_batch(shots, return_weights=weights)
+            got = got[0] if weights else got
+            assert got.tolist() == [[0] * 9, [0] * 8 + [1]]
+    shots = np.zeros((1, 12), dtype=bool)
+    shots[0, 11] = True
+    with pytest.raises(ValueError):
+        m.decode_batch(shots)
+    for empty in (np.zeros((0, 9), dtype=bool), np.zeros((0, 9))):
+        assert m.decode_batch(empty).shape == (0, 9)
+    assert m.decode_batch(np.zeros((3, 0), dtype=bool)).tolist() == [[0] * 9] * 3
+    for wrong in (np.zeros(9, dtype=bool), np.zeros((1, 9, 1), dtype=bool)):
+        with pytest.raises(ValueError, match="2D"):
+            m.decode_batch(wrong)
+
+
+@pytest.mark.parametrize("n", [1, 8, 9, 63, 64, 65])
+def test_every_observable_is_reported(n):
+    """Up to 64 observables are decoded as a mask, more as a list."""
+    m = rust_matching.Matching(np.eye(n, dtype=np.uint8))
+    shots = np.eye(n, dtype=bool)
+    assert m.decode_batch(shots).tolist() == shots.tolist()
+    assert m.decode_batch(shots, return_weights=True)[0].tolist() == shots.tolist()
+    assert [m.decode(shot).tolist() for shot in shots] == shots.tolist()
+
+
+def test_padding_of_packed_shots_is_ignored():
+    m = rust_matching.Matching(np.eye(9, dtype=np.uint8))
+    shots = np.array([[0b1, 0b1111_1110], [0, 0b1111_1111]], dtype=np.uint8)  # 7 bits too many
+    want = [[1] + [0] * 8, [0] * 8 + [1]]
+    assert m.decode_batch(shots, bit_packed_shots=True).tolist() == want
+    got, weights = m.decode_batch(shots, bit_packed_shots=True, return_weights=True)
+    assert got.tolist() == want and len(weights) == 2
+
+
 def test_nonzero_entries_are_events_in_every_dtype():
     m = rust_matching.Matching.from_detector_error_model("error(0.1) D0 L0\nerror(0.1) D1 L1")
     for value, dtype in [(256, np.int64), (512, np.uint16), (-256, np.int32), (0.5, float),
